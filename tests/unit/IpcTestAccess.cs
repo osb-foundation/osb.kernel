@@ -13,6 +13,46 @@ internal static unsafe partial class Ipc
     public static void TestOnly_Reset()
     {
         Reset();
+        IpcTargetState.TestOnly_Reset();
+    }
+
+    // Test-only: mark/unmark a PID as an active (Ready) process for Grant.
+    public static void TestOnly_SetActive(ulong pid, bool active)
+    {
+        IpcTargetState.TestOnly_SetActive(pid, active);
+    }
+
+    // Test-only: number of valid explicit ACL entries on a topic.
+    public static int TestOnly_AclCount(int index)
+    {
+        if (index < 0 || index >= _topicCount) return -1;
+        int n = 0;
+        for (int i = 0; i < IpcLimits.MaxAclEntries; i++)
+            if (_topics[index].AclValid[i] != 0) n++;
+        return n;
+    }
+
+    // Test-only: read one ACL entry.
+    public static bool TestOnly_Acl(int index, int entry, out ulong pid, out byte mask, out byte valid)
+    {
+        pid = 0; mask = 0; valid = 0;
+        if (index < 0 || index >= _topicCount || entry < 0 || entry >= IpcLimits.MaxAclEntries) return false;
+        pid = _topics[index].AclPid[entry];
+        mask = _topics[index].AclMask[entry];
+        valid = _topics[index].AclValid[entry];
+        return true;
+    }
+
+    // Test-only: find the ACL entry index for a PID, or -1.
+    public static int TestOnly_FindAcl(int index, ulong pid)
+    {
+        return FindAcl(index, pid);
+    }
+
+    // Test-only: on-disk size of one topic descriptor (for memory-bound checks).
+    public static int TestOnly_TopicSize()
+    {
+        return sizeof(IpcTopic);
     }
 
     public static void TestOnly_Counts(out int topics, out int subs, out int messages,

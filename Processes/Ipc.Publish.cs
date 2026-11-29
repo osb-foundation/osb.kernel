@@ -29,8 +29,11 @@ internal static unsafe partial class Ipc
         int t;
         if (!ResolveTopic(handle, out t)) return IpcStatus.Enoent;
         bool system = (_topics[t].Flags & SystemFlag) != 0;
-        if (system && pid != 0) return IpcStatus.Eacces;                 // D4
-        if (!system && _topics[t].OwnerPid != pid && pid != 0) return IpcStatus.Eacces;
+        if (system)
+        {
+            if (pid != 0) return IpcStatus.Eacces;                 // D4: system = Kernel only
+        }
+        else if (!HasPermission(t, pid, AclPublish)) return IpcStatus.Eacces;
 
         if (len < 0 || len > IpcLimits.MaxPayload) return IpcStatus.Einval;
         if (len > 0 && payload == null) return IpcStatus.Efault;

@@ -31,6 +31,21 @@ internal static unsafe partial class Ipc
             CancelSubscriptionLocked(s);
         }
 
+        // 2b. Remove explicit ACL grants belonging to this PID on every topic
+        //     (owner/Kernel authority is implicit and holds no entry).
+        for (int t = 0; t < _topicCount; t++)
+        {
+            if (_topics[t].Generation == 0) continue;
+            int a = FindAcl(t, pid);
+            while (a >= 0)
+            {
+                _topics[t].AclValid[a] = 0;
+                _topics[t].AclPid[a] = 0;
+                _topics[t].AclMask[a] = 0;
+                a = FindAcl(t, pid);
+            }
+        }
+
         // 3. Destroy dynamic topics owned by this process. System topics
         //    (OwnerPid 0) are never owned by a service and are preserved.
         for (int t = 0; t < _topicCount; t++)

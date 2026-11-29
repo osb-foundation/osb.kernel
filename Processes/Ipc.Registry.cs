@@ -34,6 +34,7 @@ internal static unsafe partial class Ipc
         _topics[idx].SubCount = 0;
         ClearName(_topics[idx].Name);
         CopyName(_topics[idx].Name, name, nameLen);
+        ClearAcl(idx);   // no stale grants survive slot reuse
 
         Initialized = true;
         handle = new IpcHandle((uint)idx, _topics[idx].Generation);
@@ -69,11 +70,13 @@ internal static unsafe partial class Ipc
     }
 
     // Subscribe is idempotent per (PID, Topic) (D25/D26): a repeat returns Ok
-    // and creates no second queue.
+    // and creates no second queue. Default-deny (Phase 3B): the caller must be
+    // the Kernel, the owner, or an explicit grantee holding Subscribe.
     public static IpcStatus Subscribe(ulong pid, IpcHandle handle)
     {
         int t;
         if (!ResolveTopic(handle, out t)) return IpcStatus.Enoent;
+        if (!HasPermission(t, pid, AclSubscribe)) return IpcStatus.Eacces;
         uint topicIndex = (uint)t;
         if (FindSub(pid, topicIndex) >= 0) return IpcStatus.Ok;   // idempotent
 
@@ -122,6 +125,107 @@ internal static unsafe partial class Ipc
         }
         _topics[topicIndex].SubCount--;
         _subs[s].Generation = 0;
+    }
+
+    // ---- ACL (Phase 3B): explicit grantees only; owner/Kernel implicit ----
+
+    private static void ClearAcl(int t)
+    {
+        for (int i = 0; i < IpcLimits.MaxAclEntries; i++)
+        {
+            _topics[t].AclPid[i] = 0;
+            _topics[t].AclMask[i] = 0;
+            _topics[t].AclValid[i] = 0;
+        }
+    }
+
+    private static int FindAcl(int t, ulong pid)
+    {
+        for (int i = 0; i < IpcLimits.MaxAclEntries; i++)
+            if (_topics[t].AclValid[i] != 0 && _topics[t].AclPid[i] == pid) return i;
+        return -1;
+    }
+
+    private static int FindFreeAcl(int t)
+    {
+        for (int i = 0; i < IpcLimits.MaxAclEntries; i++)
+            if (_topics[t].AclValid[i] == 0) return i;
+        return -1;
+    }
+
+    // Implicit Kernel/owner authority + explicit grantee check. `bit` is
+    // AclPublish or AclSubscribe. System topics grant authority to the Kernel
+    // only (owner is pid 0, no explicit entries are meaningful).
+    private static bool HasPermission(int t, ulong pid, byte bit)
+    {
+        if (pid == 0) return true;                     // Kernel authority
+        if (_topics[t].OwnerPid == pid) return true;   // owner implicit
+        for (int i = 0; i < IpcLimits.MaxAclEntries; i++)
+        {
+            if (_topics[t].AclValid[i] == 0) continue;
+            if (_topics[t].AclPid[i] == pid && (_topics[t].AclMask[i] & bit) != 0) return true;
+        }
+        return false;
+    }
+
+    // Kernel-internal Grant (Phase 3B). NOT exposed via any syscall. Only the
+    // owner or Kernel may grant; the target must be an active Ready process.
+    // Idempotent: a repeat ORs the bits into the existing per-PID entry.
+    public static IpcStatus Grant(ulong callerPid, IpcHandle handle, ulong targetPid, byte mask)
+    {
+        int t;
+        if (!ResolveTopic(handle, out t)) return IpcStatus.Enoent;
+        if (callerPid != 0 && _topics[t].OwnerPid != callerPid) return IpcStatus.Eacces;
+        if ((mask & ~(AclPublish | AclSubscribe)) != 0) return IpcStatus.Einval;
+        if (targetPid == 0) return IpcStatus.Einval;             // Kernel needs no entry
+        if (_topics[t].OwnerPid == targetPid) return IpcStatus.Ok; // owner implicit no-op
+        if (mask == 0) return IpcStatus.Ok;                     // ratified: zero-mask no-op
+        if (!IpcTargetState.IsActive(targetPid)) return IpcStatus.Enoent; // Ready only
+
+        int slot = FindAcl(t, targetPid);
+        if (slot >= 0) { _topics[t].AclMask[slot] |= mask; return IpcStatus.Ok; }
+        int free = FindFreeAcl(t);
+        if (free < 0) return IpcStatus.Enomem;
+        _topics[t].AclPid[free] = targetPid;
+        _topics[t].AclMask[free] = mask;
+        _topics[t].AclValid[free] = 1;
+        return IpcStatus.Ok;
+    }
+
+    // Kernel-internal Revoke (Phase 3B). NOT exposed via any syscall. Only the
+    // owner or Kernel may revoke. Idempotent. Clearing Subscribe tears down the
+    // target's subscription and cancels its deliveries via the existing path.
+    public static IpcStatus Revoke(ulong callerPid, IpcHandle handle, ulong targetPid, byte mask)
+    {
+        int t;
+        if (!ResolveTopic(handle, out t)) return IpcStatus.Enoent;
+        if (callerPid != 0 && _topics[t].OwnerPid != callerPid) return IpcStatus.Eacces;
+        if ((mask & ~(AclPublish | AclSubscribe)) != 0) return IpcStatus.Einval;
+
+        int slot = FindAcl(t, targetPid);
+        if (slot < 0) return IpcStatus.Ok;                       // absent: idempotent
+
+        byte before = _topics[t].AclMask[slot];
+        byte after = (byte)(before & ~mask);
+        bool subCleared = (before & AclSubscribe) != 0 && (after & AclSubscribe) == 0;
+
+        if (after == 0)
+        {
+            _topics[t].AclValid[slot] = 0;                       // final permission frees entry
+            _topics[t].AclPid[slot] = 0;
+            _topics[t].AclMask[slot] = 0;
+        }
+        else
+        {
+            _topics[t].AclMask[slot] = after;
+        }
+
+        if (subCleared)
+        {
+            int s = FindSub(targetPid, (uint)t);
+            if (s >= 0) CancelSubscriptionLocked(s);             // cancel Queued/InFlight/RetryPending
+        }
+        return IpcStatus.Ok;
     }
 
     // ---- growth (geometric x2, release old only after new copy succeeds) ----

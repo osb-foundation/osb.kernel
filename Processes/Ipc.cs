@@ -91,7 +91,8 @@ internal static class IpcLimits
     public const int QueueDepth = 8;          // per-subscriber capacity
     public const int MaxPayload = 64 * 1024;  // bytes per message
     public const int MaxNameBytes = 31;       // topic name usable length
-    public const long MaxIpcMemory = 1 * 1024 * 1024; // total IPC kernel bytes
+    public const int MaxAclEntries = 8;       // explicit grantees per topic (owner/Kernel implicit)
+    public const long MaxIpcMemory = 1 * 1024 * 1024; // total IPC kernel bytes (payload only)
     public const int MaxAttempts = 3;         // total attempts incl. initial (R1)
     public const ulong RetryBaseTicks = 10;   // backoff base (deferred timer)
 }
@@ -103,6 +104,13 @@ internal unsafe struct IpcTopic
     public uint Flags;               // bit0 = system topic
     public uint SubCount;            // active subscriptions
     public fixed byte Name[IpcLimits.MaxNameBytes + 1];
+    // Fixed-capacity ACL (Phase 3B). Explicit grantees only: the owner and the
+    // Kernel (pid 0) are implicit and never stored here. One entry per PID; a
+    // repeat grant ORs the mask into the existing entry. Memory is bounded by
+    // MaxTopics and is NOT part of MaxIpcMemory (payload accounting only).
+    public fixed ulong AclPid[IpcLimits.MaxAclEntries];
+    public fixed byte AclMask[IpcLimits.MaxAclEntries];   // bit0 Publish, bit1 Subscribe
+    public fixed byte AclValid[IpcLimits.MaxAclEntries];  // 0 = empty, 1 = used
 }
 
 internal unsafe struct IpcSubscription
@@ -140,6 +148,9 @@ internal unsafe struct IpcDelivery
 internal static unsafe partial class Ipc
 {
     private const uint SystemFlag = 0x1;
+    // ACL permission bits (Phase 3B). Only these two exist in v1.
+    internal const byte AclPublish = 0x1;    // bit 0
+    internal const byte AclSubscribe = 0x2;  // bit 1
 
     private static IpcTopic* _topics;
     private static int _topicCount;

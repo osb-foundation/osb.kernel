@@ -87,6 +87,17 @@ internal static unsafe partial class Scheduler
         return false;
     }
 
+    // True iff `pid` names an active (Ready) task. Zombies, free slots, and
+    // unknown PIDs are not active. Used by IPC ACL grant-target validation so a
+    // Zombie is never accepted as a new grantee merely because its PID still
+    // resolves for lifecycle/reaping (Phase 3B).
+    public static bool IsReadyPid(ulong pid)
+    {
+        for (int i = 0; i < Count; i++)
+            if (_tasks.pid[i] == pid && _tasks.state[i] == Layout.TaskReady) return true;
+        return false;
+    }
+
     // Top (16-byte aligned) of a slot's kernel stack: what the TSS RSP0 needs.
     public static ulong KernelStackTop(int slot)
     {

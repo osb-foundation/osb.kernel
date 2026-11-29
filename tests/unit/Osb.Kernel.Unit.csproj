@@ -42,6 +42,7 @@
     <Compile Include="Stubs/Kernel.cs" />
     <Compile Include="Stubs/Layout.cs" />
     <Compile Include="Stubs/NativeMethods.cs" />
+    <Compile Include="Stubs/IpcTargetState.cs" />
     <Compile Include="RegistryTestReset.cs" />
   </ItemGroup>
 

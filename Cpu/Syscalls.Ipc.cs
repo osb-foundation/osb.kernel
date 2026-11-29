@@ -1,5 +1,5 @@
-// INT 21h IPC syscalls (ABI v10, Card 3.1 Phase 3). Non-blocking topic IPC
-// exposed to ring 3 as AH=83h..8Ah. Every operation runs with IF=0 (DPL3
+// INT 21h IPC syscalls (ABI v11, Card 3.1 Phase 3). Non-blocking topic IPC
+// exposed to ring 3 as AH=83h..8Bh. Every operation runs with IF=0 (DPL3
 // interrupt gate), so the broker (Processes/Ipc*.cs) is serialized without a
 // lock. The caller PID is taken from the Scheduler, never from the user frame.
 //
@@ -24,6 +24,7 @@ internal static unsafe partial class Syscalls
     private const int IpcReceiveNum    = 0x88; // RDI=topic, RSI=dest, RDX=cap, RCX=out24
     private const int IpcAckNum        = 0x89; // RDI=delivery handle
     private const int IpcFailNum       = 0x8A; // RDI=delivery, AL=transient
+    private const int IpcAclNum        = 0x8B; // RDI=topic, RSI=target pid, RDX=mask, AL=subop(0 grant,1 revoke)
 
     private static void HandleIpc(int func, ulong* frame)
     {
@@ -61,8 +62,32 @@ internal static unsafe partial class Syscalls
             case IpcFailNum:
                 SetStatus(frame, Ipc.FailDelivery(pid, IpcHandle.FromU64(arg1), al != 0, Pit.Ticks));
                 return;
+            case IpcAclNum:
+                HandleIpcAcl(frame, pid, arg1, arg2, arg3, al);
+                return;
         }
         frame[14] = unchecked((ulong)-2); // ENOSYS
+    }
+
+    // 8Bh IPC_ACL (ABI v11): AL=0 Grant, AL=1 Revoke; RDI=topic handle,
+    // RSI=target PID, RDX=permission mask (u32). The caller PID is the trusted
+    // Kernel-derived `pid`, never a frame argument. This layer only decodes the
+    // operation and the mask width and then DELEGATES to the existing internal
+    // ACL operations (Processes/Ipc.Registry.cs) — no policy is reimplemented
+    // here. The internal Grant/Revoke already enforce owner/Kernel authority,
+    // Ready-target liveness, PID 0 / owner no-op rules, idempotent OR, capacity
+    // (Enomem) and Subscribe-teardown-on-revoke; this wrapper preserves all of
+    // it and only adds the u32 mask-width check the byte-taking internal API
+    // cannot see (RDX bits above bit 1 must be rejected, not truncated).
+    private static void HandleIpcAcl(ulong* frame, ulong pid, ulong topic, ulong target, ulong mask, int al)
+    {
+        uint m32 = (uint)mask;
+        if ((m32 & ~0x3u) != 0) { SetStatus(frame, IpcStatus.Einval); return; } // only Publish|Subscribe
+        byte m = (byte)m32;
+        IpcHandle h = IpcHandle.FromU64(topic);
+        if (al == 0) { SetStatus(frame, Ipc.Grant(pid, h, target, m)); return; }
+        if (al == 1) { SetStatus(frame, Ipc.Revoke(pid, h, target, m)); return; }
+        SetStatus(frame, IpcStatus.Einval); // invalid sub-op
     }
 
     private static void HandleIpcCreate(ulong* frame, ulong pid, ulong namePtr, ulong nameLen, int al)

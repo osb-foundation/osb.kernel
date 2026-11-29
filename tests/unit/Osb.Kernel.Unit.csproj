@@ -31,6 +31,7 @@
     <Compile Include="../../Processes/Ipc.Publish.cs" Link="Processes/Ipc.Publish.cs" />
     <Compile Include="../../Processes/Ipc.Deliver.cs" Link="Processes/Ipc.Deliver.cs" />
     <Compile Include="../../Processes/Ipc.Cleanup.cs" Link="Processes/Ipc.Cleanup.cs" />
+    <Compile Include="../../Cpu/Syscalls.Ipc.cs" Link="Cpu/Syscalls.Ipc.cs" />
     <Compile Include="../../Memory/PhysicalMemory.cs" Link="Memory/PhysicalMemory.cs" />
     <Compile Include="../../Sync/SpinLock.cs" Link="Sync/SpinLock.cs" />
     <Compile Include="Program.cs" />
@@ -38,11 +39,15 @@
     <Compile Include="AllocatorTests.cs" />
     <Compile Include="PidAllocatorTests.cs" />
     <Compile Include="IpcTests.cs" />
+    <Compile Include="IpcSyscallTests.cs" />
     <Compile Include="IpcTestAccess.cs" />
     <Compile Include="Stubs/Kernel.cs" />
     <Compile Include="Stubs/Layout.cs" />
     <Compile Include="Stubs/NativeMethods.cs" />
     <Compile Include="Stubs/IpcTargetState.cs" />
+    <Compile Include="Stubs/Scheduler.cs" />
+    <Compile Include="Stubs/Pit.cs" />
+    <Compile Include="Stubs/Syscalls.Test.cs" />
     <Compile Include="RegistryTestReset.cs" />
   </ItemGroup>
 

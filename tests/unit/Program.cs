@@ -328,6 +328,9 @@ internal static class Program
         // ==== Card 3.1: Kernel IPC core tests ====
         failures += IpcTests.Run();
 
+        // ==== Card 3.1: Public IPC ACL syscall tests (ABI v11, AH=8Bh) ====
+        failures += IpcSyscallTests.Run();
+
         // ==== Summary ====
         Console.WriteLine();
         if (failures == 0) { Console.WriteLine("ALL TESTS PASSED"); return 0; }

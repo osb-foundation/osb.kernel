@@ -10,6 +10,17 @@
 > original specification needs correction, the change is listed in Section 8 as a
 > **proposed amendment** and is **not** applied to the original document.
 
+> **Implementation status update (living note, not a rewrite of the review below).**
+> The design in this review has since been implemented: Phase 1 (IPC core), Phase 2
+> (lifecycle/timer), Phase 3 (public ABI v10, `83h–8Ah`), Phase 3B (internal
+> default-deny ACL broker), and Phase 3C (public ABI v11, `8Bh IPC_ACL` Grant/Revoke).
+> The ratified public ACL v1 uses `AH=0x8B`, `AL=0` Grant / `AL=1` Revoke,
+> `RDI`=topic handle, `RSI`=target PID, `RDX`=permission mask (u32), `RAX`=status;
+> permissions are Publish (bit 0) and Subscribe (bit 1) only; owner + Kernel are
+> implicit; no Query/list, Manage, delegation, or discovery exists. Ring 3 end-to-end
+> validation is **Phase 3D, NOT STARTED**. The D-series sections below are the original
+> design record and are left intact.
+
 ---
 
 ## 1. Method and scope

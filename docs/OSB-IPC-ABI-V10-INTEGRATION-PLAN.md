@@ -1,8 +1,12 @@
 # OSB IPC — ABI v10 and OSBKT Integration Plan
 
 **Card:** 3.1 (integration plan)
-**Status:** **ABI v10 IMPLEMENTED** (kernel dispatch + OSBKT + `ABI.md`, Phase 3).
-**Authorization grants are DEFERRED/BLOCKED** (Q-A1 open) — see §9.
+**Status:** **ABI v10 IMPLEMENTED** (kernel dispatch + OSBKT + `ABI.md`, Phase 3);
+**ABI v11 IMPLEMENTED** (IPC ACL Grant/Revoke `8Bh`, Phase 3C — public surface of
+the phase-3B internal ACL).
+**ACL enforcement is IMPLEMENTED** (internal default-deny broker in phase 3B;
+public Grant/Revoke syscall in phase 3C). Ring 3 end-to-end validation (Phase 3D)
+is **NOT STARTED** — see §7.
 **Depends on:** Kernel IPC core (Phase 1, `Processes/Ipc*.cs`) — complete and validated.
 
 This plan describes how to expose the internal IPC core to Ring 3 **without leaving
@@ -39,9 +43,13 @@ Free `AH` range today includes `0x83-0xFF`. **Ratified and implemented** allocat
 | `0x88` | `IPC_RECEIVE` | RDI=TopicHandle, RSI=dest, RDX=cap, RCX=out 24-byte view | 0 / -10 EAGAIN / neg error |
 | `0x89` | `IPC_ACK` | RDI=DeliveryHandle | 0 / neg error |
 | `0x8A` | `IPC_FAIL` | RDI=DeliveryHandle, AL=transient | 0 / neg error |
+| `0x8B` | `IPC_ACL` (v11) | RDI=TopicHandle, RSI=target PID, RDX=mask (u32), AL=subop | 0 / neg error |
 
-`ACL` management is deferred until the ACL model (Q-A1/A2/A3) is decided; the
-current `IPC_SUBSCRIBE` is **open** (no grant enforcement) — see §9.
+`ACL` management is **implemented**: the internal default-deny broker (phase 3B)
+plus the public `0x8B IPC_ACL` Grant/Revoke syscall (phase 3C, ABI v11). `AL=0`
+Grant, `AL=1` Revoke (other → `-5`). Only Publish (bit 0) and Subscribe (bit 1)
+permissions exist; the owner and Kernel are implicit. See §9 for the enforced
+semantics. No Query/list, Manage, delegation, or discovery is exposed.
 
 ## 3. Kernel dispatch changes (future)
 
@@ -78,38 +86,48 @@ return. Until then, the IPC core stays internal (Phase 1).
 
 1. ~~Ratify open questions (ACL, blocking Receive, ID exhaustion, error-code values).~~
    **Partially done:** error codes, blocking Receive (deferred), and the ABI surface
-   are ratified. **ACL model (Q-A1/A2/A3) remains OPEN.**
+   are ratified. **ACL model (Q-A1/A2/A3) ratified and implemented** (phase 3B
+   internal broker + phase 3C `8Bh` public syscall).
 2. **DONE (Phase 3):** kernel dispatch + ABI v10 + OSBKT + `ABI.md` landed together.
 3. **DONE (Phase 2, commit `fba0e9e`):** `Ipc.OnProcessExit` wired into
    `Scheduler.Release` (`Processes/Scheduler.cs:271`); `AdvanceRetries` wired into
    IRQ0 (`Cpu/Interrupts.cs:148`). (An earlier Phase 3 report wrongly called these
    "deferred"; source and history confirm they are present.)
-4. **NOT STARTED (Phase 3B):** Ring 3 end-to-end test (QEMU) exercising
-   publish/receive/ack. No such test exists; QEMU boot to `login:` is **not** IPC
-   validation.
+4. **DONE (Phase 3B, commit `2016427`):** internal default-deny ACL broker —
+   fixed-capacity per-topic explicit grantees, owner/Kernel implicit authority,
+   Grant/Revoke, process-exit grant cleanup.
+5. **DONE (Phase 3C):** public `8Bh IPC_ACL` Grant/Revoke syscall + ABI v11 +
+   OSBKT `GrantTopicPermission`/`RevokeTopicPermission` + `ABI.md`.
+6. **NOT STARTED (Phase 3D):** Ring 3 end-to-end test (QEMU) exercising
+   publish/receive/ack **and** ACL Grant/Revoke across processes. No such test
+   exists; QEMU boot to `login:` is **not** IPC/ACL validation.
 
-## 9. Phase 3A.1 authorization status (verified)
+## 9. Authorization / ACL status (implemented)
 
 - **Ratified policy:** default-deny; separate `Create`/`Publish`/`Subscribe`/`Manage`
   capabilities; explicit grants; Kernel-derived PID; dynamic ownership = creator;
   system topics Kernel-managed.
-- **Implementation status:** **BLOCKED.** The kernel has **no ACL representation**
-  (no grant table, no grant/revoke API) and Q-A1 is open, so explicit `Subscribe`
-  grants cannot be represented safely. No partial ACL was invented (milestone gate).
-- **Current effective behavior (verified in source):**
-  - `CREATE` (`Ipc.Registry.cs:20`): system topic ⇒ Kernel only (`EACCES` for Ring 3);
-    dynamic topic owner = caller.
-  - `PUBLISH` (`Ipc.Publish.cs:32-33`): system ⇒ Kernel only; dynamic ⇒ owner or Kernel.
-  - `DESTROY` (`Ipc.Registry.cs:51-52`): system ⇒ Kernel only; dynamic ⇒ owner or Kernel.
-  - `SUBSCRIBE` (`Ipc.Registry.cs:73-98`): **open** — any process may subscribe to any
-    existing topic; idempotent per (PID, Topic). **Deviation from default-deny.**
-  - `UNSUBSCRIBE`/`RECEIVE`/`ACK`/`FAIL`: own subscription/delivery only
-    (`Ipc.Registry.cs:105`, `Ipc.Deliver.cs:28/66/79`).
-  - `CREATE` with an **existing name**: **no uniqueness check** — returns `Ok` and
-    creates a distinct topic with the same name (verified `Ipc.Registry.cs:16-41`).
-- **Unblock requires:** an explicit architecture decision on ACL representation
-  (Q-A1), target model (Q-A2), and ownership operations (Q-A3), then a grant/revoke
-  API and enforcement in `Subscribe`.
+- **Implementation status:** **IMPLEMENTED.** Phase 3B added a fixed-capacity
+  per-topic ACL (8 explicit grantees; owner + Kernel implicit; Publish/Subscribe
+  bits only) with internal `Grant`/`Revoke` and default-deny enforcement in
+  `Subscribe`/`Publish`; process-exit grant cleanup runs in `Ipc.OnProcessExit`.
+  Phase 3C exposes Grant/Revoke to Ring 3 via `8Bh IPC_ACL` (ABI v11). The syscall
+  only decodes and delegates — policy stays in the broker.
+- **Effective behavior (verified in source):**
+  - `CREATE` (`Ipc.Registry.cs`): system topic ⇒ Kernel only (`EACCES` for Ring 3);
+    dynamic topic owner = caller; ACL cleared on slot reuse.
+  - `PUBLISH` (`Ipc.Publish.cs`): system ⇒ Kernel only; dynamic ⇒ owner/Kernel or a
+    grantee holding **Publish** (default-deny).
+  - `DESTROY` (`Ipc.Registry.cs`): system ⇒ Kernel only; dynamic ⇒ owner or Kernel.
+  - `SUBSCRIBE` (`Ipc.Registry.cs`): **default-deny** — owner/Kernel or a grantee
+    holding **Subscribe**; idempotent per (PID, Topic).
+  - `UNSUBSCRIBE`/`RECEIVE`/`ACK`/`FAIL`: own subscription/delivery only.
+  - `IPC_ACL` (`Syscalls.Ipc.cs` `HandleIpcAcl` → `Ipc.Grant`/`Ipc.Revoke`):
+    owner/Kernel only; target must be Ready (`-4` otherwise); pid 0 → `-5`;
+    unsupported mask bits → `-5`; zero mask → idempotent `0` (no entry); repeat
+    grant ORs; full → `-6`; revoke idempotent; clearing Subscribe cancels deliveries.
+- **Not implemented (out of scope):** ACL Query/list, Manage/delegation, topic
+  discovery, user/group authorization. Ring 3 end-to-end validation is Phase 3D.
 
 ## 8. Non-goals
 

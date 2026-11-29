@@ -291,10 +291,11 @@ Necessary and sufficient for the confirmed model:
 | `Publish` | RDI=TopicId, RSI=payload ptr, RDX=len | MessageId / `QueueFull`/`ENOENT`/`EACCES` |
 | `Receive` | RDI=TopicId, RSI=out record, RDX=buf, RCX=cap, AL=block | count / `EAGAIN`/error |
 | `Ack` | RDI=DeliveryId | 0 / error |
-| `Acl` | RDI=TopicId, RSI=subject PID, RDX=perm, RCX=subop | 0 / error |
+| `Acl` (future v11) | RDI=TopicId, RSI=subject PID, RDX=perm, AL=subop | 0 / error |
 
-ACL management is folded into one `Acl` op with a sub-operation in RCX (grant/revoke/
-list) to avoid a per-permission AH.
+ACL management is a future **ABI v11** `IPC_ACL` op (AH `0x8B`, reserved, not
+allocated): AL selects grant/revoke. There is **no `list`/Query sub-op in v1**; the
+earlier grant/revoke/list proposal is superseded (Phase 3A.7).
 
 ### D.3 Encoding and compatibility
 
@@ -347,7 +348,7 @@ Allocate IPC AHs in the free range, **bump `AbiVersion` to 10**, and update
 | Total subscriptions | 256 | 64 topics × ~4 avg; bounded kernel memory |
 | Queue entries per subscriber | 8 | Small ring; bounds one queue's memory; `ENOMEM`/`QueueFull` beyond |
 | Payload bytes per message | 64 KiB | Matches `WRITEFILE` precedent; fits 2 MiB user block copy |
-| ACL entries per topic | 8 | PID-targeted (Q-A2); ≤ live PIDs + kernel |
+| ACL entries per topic | 8 | Independent architectural constant (explicit grantees only; owner/Kernel implicit; one entry per PID; duplicate grant updates; final revoke frees). Not derived solely from `TaskCount`. |
 | Total IPC kernel memory | 1 MiB | ~1.5% of 64 MiB default; hard cap via frame accounting |
 
 All limits are **initial, conservative, and derived**; each returns `ENOMEM`/`QueueFull`

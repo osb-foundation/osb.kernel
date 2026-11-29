@@ -458,31 +458,32 @@ stale Topic IDs return `ENOENT` (Section 11.5, Q-H1).
 ## 8. Topic ownership, ACLs, authorization, default-deny
 
 - **[DECIDED D21]** Dynamic topic ownership = creator's actual PID (Kernel-derived).
-- **[RATIFIED — Card 3.1 Phase 3A.1; implementation BLOCKED on Q-A1] Security model:**
-  - **Default-deny.** A subject may `Publish`, `Subscribe`, or `Manage` a topic only
-    if an explicit ACL entry grants it. No implicit "creator can do anything" beyond
-    the ownership operations in Q-A3.
-  - **Permissions (initial):** `Publish`, `Subscribe`, `Manage` (create/destroy/
-    grant). Initial ACL targets are **PIDs only** (Q-A2); uid/gid groups are a later
-    extension.
-  - **Ownership operations:** the owner may `Destroy` and may `Grant/Revoke` Manage
-    (Q-A3, open).
+- **[RATIFIED — Card 3.1 Phase 3A.7] Security model (NOT yet implemented):**
+  - **Default-deny.** A subject may `Publish` or `Subscribe` a topic only if an
+    explicit ACL entry grants it. Owner and Kernel privileges are implicit.
+  - **Permissions (v1, ratified Phase 3A.7):** exactly `Publish` (bit 0) and
+    `Subscribe` (bit 1). ACL targets are **PIDs only**; user/group authorization is
+    deferred.
+  - **Ownership operations:** the owner may `Destroy` and may `Grant/Revoke`
+    Publish/Subscribe. Only the owner or Kernel may Grant/Revoke. There is **no
+    `Manage` permission and no delegation** in v1.
   - **Ring 3 → Ring 0:** denied by default and always (D4).
   - **Kernel internal:** Ring 0 components bypass the ACL via the internal API (R6),
     but are still subject to topic existence checks.
-- **[OPEN Q-A1]** ACL representation (per-topic table vs capability list) is not
-  fixed; recommendation in Section 13.
-- **Status (Phase 3A.1, verified against source):** The model above is **ratified**
+- **[RATIFIED Q-A1 — Phase 3A.7]** ACL representation is a fixed-capacity array
+  (8 explicit-grantee entries) embedded in `IpcTopic`; see Sections 13 and 16.
+- **Status (Phase 3A.7, verified against source):** The model above is **ratified**
   but **not implemented**. There is **no ACL representation** in the kernel — no
   per-topic grant table and no grant/revoke API exist (`Processes/Ipc*.cs` define
   only `OwnerPid`/`Flags`; a code search for `Acl`/`Grant`/`Revoke`/`Permission`
   returns nothing) — so explicit `Subscribe` grants **cannot be represented
-  safely** yet (Q-A1 still open). Consequently the current v10 implementation does
-  **not** enforce default-deny for `Subscribe`: any process may subscribe to any
-  existing topic. Owner/kernel authorization **is** enforced for `Publish`
+  safely** yet. Consequently the current v10 implementation does **not** enforce
+  default-deny for `Subscribe`: any process may subscribe to any existing topic.
+  Owner/kernel authorization **is** enforced for `Publish`
   (`Ipc.Publish.cs:32-33`) and `Destroy` (`Ipc.Registry.cs:51-52`). The open
   `Subscribe` is a **known deviation, not an approved grant**; per the milestone
-  gate no partial ACL was invented. **Blocked pending Q-A1/A2/A3.**
+  gate no partial ACL was invented. **Implementation is authorized only after an
+  explicit Phase 3B instruction; ACL is still NOT implemented.**
 
 Authorization is evaluated in the broker **using the caller's Kernel-derived uid/gid**
 (Section 4.10), never a Ring 3-supplied identity.
@@ -835,8 +836,9 @@ int       Ack(DeliveryId d)
 ### 15.3 Ring 0 internal API (proposed) **[PROPOSED]**
 
 A separate internal entry (not the Ring 3 ABI) lets Ring 0 components publish to
-Ring 3 and query broker state (R6). It shares the broker core but bypasses the
-Ring 3 ACL (still subject to topic existence).
+Ring 3 and query broker state (R6). This is **not** a Ring 3 ACL Query operation;
+a Ring 3 ACL Query/list is **excluded from v1**. It shares the broker core but
+bypasses the Ring 3 ACL (still subject to topic existence).
 
 ### 15.4 ABI impact when implemented (future)
 
@@ -852,13 +854,13 @@ decisions.
 
 | ID | Question | Options / trade-offs | Recommendation |
 |---|---|---|---|
-| Q-N1 | Topic naming grammar, case sensitivity, max length | Free-form bytes vs restricted charset; case-sensitive vs insensitive (DOS-like is insensitive) | Restricted ASCII, case-insensitive, length ≤ 64; system topics use a reserved prefix |
+| Q-N1 | Topic naming grammar, case sensitivity, max length | Free-form bytes vs restricted charset; case-sensitive vs insensitive | **Ratified (3A.7):** byte-string label, **case-sensitive**, length **1..31** (matches `IpcLimits.MaxNameBytes`); duplicates allowed; labels are not identifiers. |
 | Q-N2 | Wildcard/prefix subscriptions vs exact match | Wildcards add routing complexity and ACL ambiguity | Exact-name only for v1; revisit with a routing need |
 | Q-S2 | Repeated Subscribe result | `0` vs distinct `AlreadySubscribed` | Return `0` (idempotent); no new code |
 | Q-S3 | Unsubscribe of nonexistent subscription | Error vs silent success | `ENOENT` (explicit, matches D17 spirit) |
-| Q-A1 | ACL representation | Per-topic table vs capability list | Per-topic table keyed by PID (simple, Kernel-owned) |
+| Q-A1 | ACL representation | Fixed-capacity embedded array vs capability list | **Ratified (3A.7):** fixed-capacity array (8 explicit-grantee entries) embedded in `IpcTopic`, keyed by PID. |
 | Q-A2 | ACL targets initially PIDs only? | PID-only vs uid/gid groups | PID-only for v1; groups later |
-| Q-A3 | Can owners delegate Manage? | Yes vs no | Yes, owner may grant/revoke Manage to a PID |
+| Q-A3 | ~~Can owners delegate Manage?~~ | — | **[SUPERSEDED — Phase 3A.7]** No `Manage` permission and no delegation in v1; only owner/Kernel grant/revoke. |
 | Q-D1 | Do retries reuse the Delivery ID? | Reuse vs new ID per attempt | **Reuse** (stable ACK/dedup) |
 | Q-D2 | ACK of unknown/foreign/already-ACKed ID | Error variants | `ENOENT`/`EACCES`/idempotent-0 respectively (decide) |
 | Q-M1 | Shared user page vs copy-on-receive | Shared page needs new U/S mapping; copy is simple | Copy-on-receive for v1 |

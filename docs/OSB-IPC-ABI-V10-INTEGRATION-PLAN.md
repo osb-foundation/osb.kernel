@@ -40,8 +40,11 @@ Free `AH` range today includes `0x83-0xFF`. **Ratified and implemented** allocat
 | `0x89` | `IPC_ACK` | RDI=DeliveryHandle | 0 / neg error |
 | `0x8A` | `IPC_FAIL` | RDI=DeliveryHandle, AL=transient | 0 / neg error |
 
-`ACL` management is deferred until the ACL model (Q-A1/A2/A3) is decided; the
-current `IPC_SUBSCRIBE` is **open** (no grant enforcement) — see §9.
+`ACL` management is deferred; the v1 model is ratified in Phase 3A.7 (embedded
+fixed array, Publish/Subscribe, owner/Kernel implicit) and is **not yet
+implemented**. The current `IPC_SUBSCRIBE` is **open** (no grant enforcement) —
+see §9. A future public ACL API is planned for **ABI v11** (AH `0x8B`, reserved,
+not allocated).
 
 ## 3. Kernel dispatch changes (future)
 
@@ -78,7 +81,8 @@ return. Until then, the IPC core stays internal (Phase 1).
 
 1. ~~Ratify open questions (ACL, blocking Receive, ID exhaustion, error-code values).~~
    **Partially done:** error codes, blocking Receive (deferred), and the ABI surface
-   are ratified. **ACL model (Q-A1/A2/A3) remains OPEN.**
+   are ratified. **ACL model ratified in Phase 3A.7 (Publish/Subscribe, owner/Kernel
+   implicit, no Manage/delegation); implementation NOT started.**
 2. **DONE (Phase 3):** kernel dispatch + ABI v10 + OSBKT + `ABI.md` landed together.
 3. **DONE (Phase 2, commit `fba0e9e`):** `Ipc.OnProcessExit` wired into
    `Scheduler.Release` (`Processes/Scheduler.cs:271`); `AdvanceRetries` wired into
@@ -90,12 +94,14 @@ return. Until then, the IPC core stays internal (Phase 1).
 
 ## 9. Phase 3A.1 authorization status (verified)
 
-- **Ratified policy:** default-deny; separate `Create`/`Publish`/`Subscribe`/`Manage`
-  capabilities; explicit grants; Kernel-derived PID; dynamic ownership = creator;
-  system topics Kernel-managed.
+- **Ratified policy (Phase 3A.7):** default-deny; `Publish`/`Subscribe` bits only;
+  owner/Kernel implicit privileges; owner/Kernel grant/revoke; Kernel-derived PID;
+  dynamic ownership = creator; system topics Kernel-managed. No `Manage`, no
+  delegation.
 - **Implementation status:** **BLOCKED.** The kernel has **no ACL representation**
-  (no grant table, no grant/revoke API) and Q-A1 is open, so explicit `Subscribe`
-  grants cannot be represented safely. No partial ACL was invented (milestone gate).
+  (no grant table, no grant/revoke API); the model is ratified (Phase 3A.7) but
+  unimplemented, so explicit `Subscribe` grants cannot be represented safely. No
+  partial ACL was invented (milestone gate).
 - **Current effective behavior (verified in source):**
   - `CREATE` (`Ipc.Registry.cs:20`): system topic ⇒ Kernel only (`EACCES` for Ring 3);
     dynamic topic owner = caller.
@@ -107,9 +113,9 @@ return. Until then, the IPC core stays internal (Phase 1).
     (`Ipc.Registry.cs:105`, `Ipc.Deliver.cs:28/66/79`).
   - `CREATE` with an **existing name**: **no uniqueness check** — returns `Ok` and
     creates a distinct topic with the same name (verified `Ipc.Registry.cs:16-41`).
-- **Unblock requires:** an explicit architecture decision on ACL representation
-  (Q-A1), target model (Q-A2), and ownership operations (Q-A3), then a grant/revoke
-  API and enforcement in `Subscribe`.
+- **Unblock requires:** the ratified model (Phase 3A.7: representation Q-A1, target
+  model Q-A2, ownership Q-A3) is settled; remaining work is an explicit Phase 3B
+  implementation instruction, then a grant/revoke API and enforcement in `Subscribe`.
 
 ## 8. Non-goals
 

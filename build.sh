@@ -97,8 +97,13 @@ mkdir /OSB/TEMP
 mkdir /OSB/APPS
 mkdir /OSB/ROOT
 mkdir /OSB/ROOT/TRASH
+mkdir /OSB/I18N
 EOF
 printf 'OSB File System test.\nCase-sensitive filenames: ON\nHome is A:\\OSB\\ROOT.\n' > "$OBJ/fs/welcome.txt"
+
+# Stage I18N catalog files for Shell localization (Card 11).
+cp "$ROOT/../osb.shell/I18N/en-US.i18n" "$OBJ/fs/en-US.i18n" 2>/dev/null || true
+cp "$ROOT/../osb.shell/I18N/pt-BR.i18n" "$OBJ/fs/pt-BR.i18n" 2>/dev/null || true
 
 # Login system seeds: PASSWD (root, passwordless, uid 0, home A:\OSB\ROOT) and
 # SUDOERS. WITH_TESTS=1 additionally seeds a non-root non-sudoer (tester, uid 1)
@@ -119,7 +124,7 @@ fi
 # image copy — see osb.shell/tests/golden/golden.sh patch_boot).
 printf '%s\n' "${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}" > "$OBJ/fs/boot.txt"
 
-{ cat "$OBJ/fs/populate.txt"; printf 'write "%s" /OSB/README.TXT\n' "$OBJ/fs/welcome.txt"; printf 'write "%s" /OSB/CONF/PASSWD\n' "$OBJ/fs/passwd.txt"; printf 'write "%s" /OSB/CONF/SUDOERS\n' "$OBJ/fs/sudoers.txt"; printf 'sif /OSB/TEMP mode 040777\n'; printf 'sif /OSB/CONF/PASSWD mode 0100600\n'; printf 'sif /OSB/CONF/SUDOERS mode 0100600\n'; printf 'write "%s" /OSB/CONF/BOOT\n' "$OBJ/fs/boot.txt"; printf 'write "%s" /OSB/CONF/VERSION.dat\n' "$OBJ/fs/generated-metadata.dat"; } > "$OBJ/fs/populate2.txt"
+{ cat "$OBJ/fs/populate.txt"; printf 'write "%s" /OSB/README.TXT\n' "$OBJ/fs/welcome.txt"; printf 'write "%s" /OSB/CONF/PASSWD\n' "$OBJ/fs/passwd.txt"; printf 'write "%s" /OSB/CONF/SUDOERS\n' "$OBJ/fs/sudoers.txt"; printf 'sif /OSB/TEMP mode 040777\n'; printf 'sif /OSB/CONF/PASSWD mode 0100600\n'; printf 'sif /OSB/CONF/SUDOERS mode 0100600\n'; printf 'write "%s" /OSB/CONF/BOOT\n' "$OBJ/fs/boot.txt"; printf 'write "%s" /OSB/CONF/VERSION.dat\n' "$OBJ/fs/generated-metadata.dat"; [ -f "$OBJ/fs/en-US.i18n" ] && printf 'write "%s" /OSB/I18N/en-US.i18n\n' "$OBJ/fs/en-US.i18n"; [ -f "$OBJ/fs/pt-BR.i18n" ] && printf 'write "%s" /OSB/I18N/pt-BR.i18n\n' "$OBJ/fs/pt-BR.i18n"; } > "$OBJ/fs/populate2.txt"
 dbg debugfs -w -f "$OBJ/fs/populate2.txt" "$OUT_IMG"
 # debugfs "write" does not update the inode/block bitmaps: reconcile them or the
 # kernel's allocators would hand out the seeded files' inodes (e.g. SUDOERS).

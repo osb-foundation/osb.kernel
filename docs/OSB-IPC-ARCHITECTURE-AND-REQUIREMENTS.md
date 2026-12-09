@@ -305,7 +305,7 @@ choice, not a language/ABI guarantee.
 
 ### 4.13 Documentation conventions
 
-**[NORMATIVE]** `osb.docs/CONTRIBUTING.md` requires status-aware, source-linked,
+**[NORMATIVE]** `osb.knowledge/schemas/document-conventions.md` requires status-aware, source-linked,
 Markdown-first docs; `osb.kernel/OSB_ARCHITECTURE.md` is the authoritative
 cross-repo architecture and uses the `[DECIDED]/[CURRENT]/[PROPOSED]/[OPEN]`
 label scheme this document mirrors. The kernel `docs/` directory already hosts
@@ -946,7 +946,7 @@ sequence for the implementation card(s):
 | Credentials | `Scheduler.Tasks.cs:17-20`; `Scheduler.cs:71-74` |
 | Growable registry pattern | `osb.kernel/Processes/EmbeddedRegistry.cs:1-20,66-90` |
 | Index+generation handles | `osb.oslang/OSLANG-0.8-SPEC.md §2` |
-| Doc conventions | `osb.docs/CONTRIBUTING.md`; `osb.kernel/OSB_ARCHITECTURE.md` |
+| Doc conventions | `osb.knowledge/schemas/document-conventions.md`; `osb.kernel/OSB_ARCHITECTURE.md` |
 
 ---
 

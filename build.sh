@@ -14,11 +14,37 @@
 # grub-mkrescue.
 set -euo pipefail
 
+
+
+# ============================================================================
+# Build configuration and helper functions
+# ============================================================================
+
+# Builds the bootable OSB kernel ISO (osb.iso) from src/Osb.Kernel.
+#
+# Pipeline:
+#   1. csc (via the .NET SDK) compiles the freestanding C# against our own
+#      mini-CoreLib (MiniCoreLib.cs) -> OsbKernel.dll (managed IL only).
+#   2. ilc (NativeAOT) turns that IL into a bare x86-64 object file, with no
+#      BCL and no runtime.
+#   3. $CC assembles the Multiboot2 boot stub (boot.S) and the .S helpers.
+#   4. ld.lld links boot.o + OsbKernel.o with linker.ld into a Multiboot2 ELF.
+#   5. grub-mkrescue wraps it in a bootable ISO (GRUB BIOS).
+#
+# Requires: dotnet (10.x SDK), clang or gcc, lld (ld.lld), xorriso,
+# grub-mkrescue.
+set -euo pipefail
+
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 OBJ="$ROOT/obj/kernel"
 ISO_DIR="$ROOT/iso"
 OUT_ISO="$ROOT/osb.iso"
 OUT_IMG="$ROOT/osb.img"
+
+# Source the shared filesystem-configuration generator so the image build and
+# the regression tests exercise exactly one copy of the passwd.txt / sudoers.txt
+# / populate.txt generation logic.
+source "$ROOT/scripts/generate-fs-accounts.sh"
 
 # Assembler for the .S files (GNU syntax; clang preferred, gcc works too).
 if [[ -z "${CC:-}" ]]; then
@@ -87,18 +113,7 @@ dd if=/dev/zero of="$OUT_IMG" bs=1M count=16 >/dev/null 2>&1
 mke2fs -t ext4 -b 4096 \
   -O ^has_journal,^metadata_csum,^flex_bg,^dir_index \
   -L "OSB" "$OUT_IMG" >/dev/null 2>&1
-cat > "$OBJ/fs/populate.txt" <<'EOF'
-mkdir /OSB
-mkdir /OSB/BIN
-mkdir /OSB/CONF
-mkdir /OSB/HELP
-mkdir /OSB/HOME
-mkdir /OSB/TEMP
-mkdir /OSB/APPS
-mkdir /OSB/ROOT
-mkdir /OSB/ROOT/TRASH
-mkdir /OSB/I18N
-EOF
+# populate.txt directory tree is written by generate_fs_config below.
 printf 'OSB File System test.\nCase-sensitive filenames: ON\nHome is A:\\OSB\\ROOT.\n' > "$OBJ/fs/welcome.txt"
 
 # Stage I18N catalog files for Shell localization (Card 11).
@@ -109,21 +124,19 @@ cp "$ROOT/../osb.shell/I18N/pt-BR.i18n" "$OBJ/fs/pt-BR.i18n" 2>/dev/null || true
 # SUDOERS. WITH_TESTS=1 additionally seeds a non-root non-sudoer (tester, uid 1)
 # and a non-root sudoer (sudoer, uid 2) for the 1c security tests (I5); the
 # default image ships root only.
-if [[ "${WITH_TESTS:-0}" == "1" ]]; then
-    printf 'root::0:A:\\OSB\\ROOT\ntester:pw:1:A:\\OSB\\HOME\\tester\nsudoer:pw:2:A:\\OSB\\HOME\\sudoer\nabcdefghijklmno:pw:3:A:\\OSB\\HOME\\abcdefghijklmno\n' > "$OBJ/fs/passwd.txt"
-    printf 'root\nsudoer\n' > "$OBJ/fs/sudoers.txt"
-    printf 'mkdir /OSB/HOME/tester\nmkdir /OSB/HOME/sudoer\nmkdir /OSB/HOME/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
-    printf 'mkdir /OSB/tester\nmkdir /OSB/sudoer\nmkdir /OSB/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
-else
-    printf 'root::0:A:\\OSB\\ROOT\n' > "$OBJ/fs/passwd.txt"
-    printf 'root\n' > "$OBJ/fs/sudoers.txt"
-fi
+generate_fs_config "$OBJ" "${WITH_TESTS:-0}"
 
 # Boot program: A:\OSB\CONF\BOOT names the program the kernel launches (one
 # line). Defaults to SHELL.EXE; OSB_BOOT_PROGRAM overrides the seed at build
 # time (the golden harness instead patches CONF/BOOT per case on a throwaway
 # image copy — see osb.shell/tests/golden/golden.sh patch_boot).
-printf '%s\n' "${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}" > "$OBJ/fs/boot.txt"
+# The image builder does NOT reinterpret or rewrite BOOT configuration.
+# Supplied BOOT content is staged verbatim; runtime executable lookup belongs
+# to the OS/runtime and shell, not the image builder.
+BOOT_PROGRAM="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
+
+printf '%s\n' "$BOOT_PROGRAM" > "$OBJ/fs/boot.txt"
+
 
 { cat "$OBJ/fs/populate.txt"; printf 'write "%s" /OSB/README.TXT\n' "$OBJ/fs/welcome.txt"; printf 'write "%s" /OSB/CONF/PASSWD\n' "$OBJ/fs/passwd.txt"; printf 'write "%s" /OSB/CONF/SUDOERS\n' "$OBJ/fs/sudoers.txt"; printf 'sif /OSB/TEMP mode 040777\n'; printf 'sif /OSB/CONF/PASSWD mode 0100600\n'; printf 'sif /OSB/CONF/SUDOERS mode 0100600\n'; printf 'write "%s" /OSB/CONF/BOOT\n' "$OBJ/fs/boot.txt"; printf 'write "%s" /OSB/CONF/VERSION.dat\n' "$OBJ/fs/generated-metadata.dat"; [ -f "$OBJ/fs/en-US.i18n" ] && printf 'write "%s" /OSB/I18N/en-US.i18n\n' "$OBJ/fs/en-US.i18n"; [ -f "$OBJ/fs/pt-BR.i18n" ] && printf 'write "%s" /OSB/I18N/pt-BR.i18n\n' "$OBJ/fs/pt-BR.i18n"; } > "$OBJ/fs/populate2.txt"
 dbg debugfs -w -f "$OBJ/fs/populate2.txt" "$OUT_IMG"
@@ -283,6 +296,7 @@ isr_common:
     addq $16, %rsp           /* drop [vector][dummy error code] */
     iretq
 ASM
+
 "$CC" -c -nostdlib -ffreestanding -o "$OBJ/interrupts.o" "$ISR"
 "$CC" -c -nostdlib -ffreestanding -o "$OBJ/boot.o" "$ROOT/boot.S"
 "$CC" -c -nostdlib -ffreestanding -o "$OBJ/sched.o" "$ROOT/sched.S"
@@ -312,6 +326,12 @@ if [[ -d "$KISS_DIR" ]]; then
         dbg debugfs -w -R "write \"$f\" /OSB/BIN/KISS/$name" "$OUT_IMG"
         echo "    staged /OSB/BIN/KISS/$name"
     done
+    # Also stage as KISS.OSL at BIN root so CONF/BOOT can reference it with a
+    # simple absolute path (A:\OSB\BIN\KISS.OSL) without needing a subdirectory.
+    if [[ -f "$KISS_DIR/main.osl" ]]; then
+        dbg debugfs -w -R "write \"$KISS_DIR/main.osl\" /OSB/BIN/KISS.OSL" "$OUT_IMG"
+        echo "    staged /OSB/BIN/KISS.OSL"
+    fi
 fi
 
 # ----- stage the OSLANG.EXE interpreter + Hello World (Card 1.6) -----

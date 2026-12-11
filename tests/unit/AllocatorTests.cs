@@ -190,6 +190,101 @@ internal static unsafe class AllocatorTests
         SpinLock.Release(c);
         Check(true, "D4: 200 alloc/free cycles complete, lock free at end");
 
+        // ==== E. Partial-frame reservation and overlapping accounting ====
+        // Regression tests for MM.1 fixes:
+        //   - Reserve() rounds hi up to frame boundary (partial frame protected)
+        //   - Set() guards against double-set (overlapping reservations don't inflate _used)
+
+        // Test A: Reserve() rounds the upper boundary up to the next frame.
+        // Range [0x2200000, 0x2200FFF + 100) ends inside frame 8193
+        // ([0x2201000, 0x2202000)). Both frame 8192 ([0x2200000, 0x2201000)) and
+        // frame 8193 must be reserved; frame 8194 ([0x2202000, 0x2203000)) must not.
+        base0 = Reset();
+        ulong usedBefore = PhysicalMemory.Used;
+        ulong allocatableBefore = PhysicalMemory.Total - usedBefore;
+        PhysicalMemory.Reserve(0x2200000, 0x2200FFF + 100);
+        Check(PhysicalMemory.Used == usedBefore + 2, "EA: partial-frame upper boundary reserves the partial frame");
+        Check(PhysicalMemory.Total - PhysicalMemory.Used == allocatableBefore - 2,
+            "EB: allocatable frame count decreased by 2");
+
+        // Verify reserved frames are not handed out by Alloc.
+        // Alloc scans from frame 0 upward: frames 0-7679 are free, 7680-8191 are
+        // reserved by Init (user block), 8192-8193 are now reserved by our call.
+        // Allocating below the reserved region then checking the next address
+        // confirms the reserved frames are skipped. The terminating Alloc (first
+        // result >= 0x2200000) claims frame 8194 but is discarded; release it so
+        // the following checks start clean.
+        ulong[] allocsA = new ulong[8000];
+        int allocCountA = 0;
+        ulong addrA;
+        while (true)
+        {
+            addrA = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            if (addrA == 0 || addrA >= 0x2200000UL) break;
+            allocsA[allocCountA++] = addrA;
+        }
+        // EC: the next Alloc must skip the reserved pair 8192-8193 (and the
+        // frame 8194 claimed by the loop's discarded terminator above).
+        ulong nextA = PhysicalMemory.Alloc(1, Layout.FrameSize);
+        Check(nextA >= 0x2202000UL,
+            "EC: alloc skips partially-reserved frames (next >= 0x2202000, past the reserved pair)");
+        // Release every frame claimed in this section: the loop's discarded
+        // terminator (addrA == 0x2202000, frame 8194), EC's result (nextA),
+        // and the 7680 frames collected below 0x2200000.
+        if (addrA != 0) PhysicalMemory.Free(addrA, 1);
+        if (nextA != 0) PhysicalMemory.Free(nextA, 1);
+        for (int i = 0; i < allocCountA; i++) PhysicalMemory.Free(allocsA[i], 1);
+        ulong afterPartial = PhysicalMemory.Used;
+
+        // EA2: the frame immediately after the partial upper boundary
+        // ([0x2202000, 0x2203000), frame 8194) must NOT already be reserved:
+        // reserving it fresh must claim exactly one new frame.
+        PhysicalMemory.Reserve(0x2202000, 0x2203000);
+        Check(PhysicalMemory.Used == afterPartial + 1,
+            "EA2: frame immediately after partial boundary is not already reserved");
+
+        // EA3: lower-boundary partial case. Range [0x2300800, 0x2301000) starts
+        // mid-frame 8448 and ends exactly at its boundary; only frame 8448 may
+        // be reserved. Frame 8447 ([0x22FF000, 0x2300000)) below the lower
+        // boundary must not already be reserved.
+        base0 = Reset();
+        PhysicalMemory.Reserve(0x2300800, 0x2301000);
+        Check(PhysicalMemory.Used == base0 + 1,
+            "EA3: lower partial boundary reserves the containing frame only");
+        PhysicalMemory.Reserve(0x22FF000, 0x2300000);
+        Check(PhysicalMemory.Used == base0 + 2,
+            "EA4: frame below lower partial boundary is not already reserved");
+
+        // Test B: Overlapping reservations do not double-count _used.
+        base0 = Reset();
+        usedBefore = PhysicalMemory.Used;
+        // Reserve frame 2048 fully: [0x2200000, 0x2201000)
+        PhysicalMemory.Reserve(0x2200000, 0x2201000);
+        Check(PhysicalMemory.Used == usedBefore + 1, "BA: single frame reserve increments used by 1");
+        // Overlapping range [0x2200800, 0x2201800) overlaps frame 2048 (already reserved)
+        // and includes frame 2049 (new). Only frame 2049 should increment _used.
+        PhysicalMemory.Reserve(0x2200800, 0x2201800);
+        Check(PhysicalMemory.Used == usedBefore + 2, "BB: overlapping reserve only counts new frames");
+        // Repeated reservation of the same range must not inflate _used.
+        PhysicalMemory.Reserve(0x2200000, 0x2201000);
+        Check(PhysicalMemory.Used == usedBefore + 2, "BC: repeated reserve does not inflate used");
+
+        // Verify the overlapping-reserved frames are not handed out by Alloc.
+        ulong[] allocsB = new ulong[8000];
+        int allocCountB = 0;
+        ulong addrB;
+        while (allocCountB < allocsB.Length &&
+               (addrB = PhysicalMemory.Alloc(1, Layout.FrameSize)) != 0 &&
+               addrB < 0x2200000UL)
+        {
+            allocsB[allocCountB++] = addrB;
+        }
+        ulong nextB = PhysicalMemory.Alloc(1, Layout.FrameSize);
+        Check(nextB == 0UL || nextB >= 0x2202000UL,
+            "BD: alloc skips overlapping-reserved frames (next >= 0x2202000 or exhausted)");
+        for (int i = 0; i < allocCountB; i++) PhysicalMemory.Free(allocsB[i], 1);
+        if (nextB != 0) PhysicalMemory.Free(nextB, 1);
+
         Console.WriteLine();
         if (failures == 0) { Console.WriteLine("ALLOCATOR: ALL TESTS PASSED"); return 0; }
         Console.WriteLine($"ALLOCATOR: {failures} TEST(S) FAILED");

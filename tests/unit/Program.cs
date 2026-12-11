@@ -331,6 +331,9 @@ internal static class Program
         // ==== Card 3.1: Public IPC ACL syscall tests (ABI v11, AH=8Bh) ====
         failures += IpcSyscallTests.Run();
 
+        // ==== MM.0/MM.1 TLS reservation vs heap boundary tests ====
+        failures += LayoutBoundaryTests.Run();
+
         // ==== Summary ====
         Console.WriteLine();
         if (failures == 0) { Console.WriteLine("ALL TESTS PASSED"); return 0; }

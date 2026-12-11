@@ -53,10 +53,20 @@ internal static class Layout
     public const ulong UserTlsBase = 0x2100000;   // TlsTop of slot 1
     public const int UserTlsStride = 0x1000;      // 4 KiB per task slot
     public const int TlsObjectSize = 0xD0;        // 208-byte tls_CurrentThread
-    // End of the TLS area (8 slots). A helper that allocates without setting up
-    // its own heap gets [UserTlsEnd, UserLimit-16): above every TLS slot and
-    // below the 16-byte key-event slot at UserLimit-16.
-    public const ulong UserTlsEnd = UserTlsBase + 8UL * (ulong)UserTlsStride;
+    public const int UserTlsSlotCount = 8;        // active TLS slots (slot 0 = kernel console, never enters ring 3)
+
+    // End of the active TLS slots: UserTlsBase + 8 * 0x1000 = 0x2108000 (32 KiB used).
+    // Only slots [UserTlsBase, UserTlsSlotsEnd) are used for per-task TLS.
+    public const ulong UserTlsSlotsEnd = UserTlsBase + (ulong)UserTlsSlotCount * (ulong)UserTlsStride;
+
+    // End of the full TLS reservation: UserTlsBase + 512 KiB = 0x2180000.
+    // The reservation is [UserTlsBase, UserTlsReservationEnd) = [0x2100000, 0x2180000).
+    // The region between UserTlsSlotsEnd (0x2108000) and UserTlsReservationEnd (0x2180000)
+    // (480 KiB) is reserved, not available to the heap. The heap starts at UserTlsReservationEnd.
+    public const ulong UserTlsReservationEnd = UserTlsBase + 0x80000UL;
+
+    // Heap limit (exclusive) = UserLimit - 16, leaving the 16-byte key-event slot at the top.
+    // Heap region: [UserTlsReservationEnd, UserTlsHeapEnd) = [0x2180000, 0x21FFFF0).
     public const ulong UserTlsHeapEnd = UserLimit - 16;
 
     // Thread pointer (FS base value) for a task slot. Slot 0 is the kernel

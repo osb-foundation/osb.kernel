@@ -170,7 +170,7 @@ internal static unsafe class PhysicalMemory
         }
     }
 
-    private static void Reserve(ulong lo, ulong hi)
+    internal static void Reserve(ulong lo, ulong hi)
     {
         if (lo < _floor) lo = _floor;
         if (hi > _top) hi = _top;

@@ -14,19 +14,7 @@
 # grub-mkrescue.
 set -euo pipefail
 
-# ============================================================================
-# Test target handling (early exit to avoid building kernel image)
-# ============================================================================
 
-# Handle test targets early to avoid building kernel image.
-# No BOOT argument parsing targets here: the image builder must not
-# reinterpret runtime BOOT configuration (see MM.0 Finding A).
-# FormatU64Hex tests live in osb.oslang (see build-oslang.sh).
-case "${1:-}" in
-  *)
-    # Normal build mode - continue to build steps
-    ;;
-esac
 
 # ============================================================================
 # Build configuration and helper functions
@@ -52,6 +40,11 @@ OBJ="$ROOT/obj/kernel"
 ISO_DIR="$ROOT/iso"
 OUT_ISO="$ROOT/osb.iso"
 OUT_IMG="$ROOT/osb.img"
+
+# Source the shared filesystem-configuration generator so the image build and
+# the regression tests exercise exactly one copy of the passwd.txt / sudoers.txt
+# / populate.txt generation logic.
+source "$ROOT/scripts/generate-fs-accounts.sh"
 
 # Assembler for the .S files (GNU syntax; clang preferred, gcc works too).
 if [[ -z "${CC:-}" ]]; then
@@ -120,18 +113,7 @@ dd if=/dev/zero of="$OUT_IMG" bs=1M count=16 >/dev/null 2>&1
 mke2fs -t ext4 -b 4096 \
   -O ^has_journal,^metadata_csum,^flex_bg,^dir_index \
   -L "OSB" "$OUT_IMG" >/dev/null 2>&1
-cat > "$OBJ/fs/populate.txt" <<'EOF'
-mkdir /OSB
-mkdir /OSB/BIN
-mkdir /OSB/CONF
-mkdir /OSB/HELP
-mkdir /OSB/HOME
-mkdir /OSB/TEMP
-mkdir /OSB/APPS
-mkdir /OSB/ROOT
-mkdir /OSB/ROOT/TRASH
-mkdir /OSB/I18N
-EOF
+# populate.txt directory tree is written by generate_fs_config below.
 printf 'OSB File System test.\nCase-sensitive filenames: ON\nHome is A:\\OSB\\ROOT.\n' > "$OBJ/fs/welcome.txt"
 
 # Stage I18N catalog files for Shell localization (Card 11).
@@ -142,23 +124,7 @@ cp "$ROOT/../osb.shell/I18N/pt-BR.i18n" "$OBJ/fs/pt-BR.i18n" 2>/dev/null || true
 # SUDOERS. WITH_TESTS=1 additionally seeds a non-root non-sudoer (tester, uid 1)
 # and a non-root sudoer (sudoer, uid 2) for the 1c security tests (I5); the
 # default image ships root only.
-if [[ "${WITH_TESTS:-0}" == "1" ]]; then
-    printf 'root::0:A:\\OSB\\ROOT\n'
-    printf 'tester:pw:1:A:\\OSB\\HOME\\tester\n'
-    printf 'sudoer:pw:2:A:\\OSB\\HOME\\sudoer\n'
-    printf 'abcdefghijklmno:pw:3:A:\\OSB\\HOME\\abcdefghijklmno\n' > "$OBJ/fs/passwd.txt"
-    printf 'root\n'
-    printf 'sudoer\n' > "$OBJ/fs/sudoers.txt"
-    printf 'mkdir /OSB/HOME/tester\n'
-    printf 'mkdir /OSB/HOME/sudoer\n'
-    printf 'mkdir /OSB/HOME/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
-    printf 'mkdir /OSB/tester\n'
-    printf 'mkdir /OSB/sudoer\n'
-    printf 'mkdir /OSB/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
-else
-    printf 'root::0:A:\\OSB\\ROOT\n' > "$OBJ/fs/passwd.txt"
-    printf 'root\n' > "$OBJ/fs/sudoers.txt"
-fi
+generate_fs_config "$OBJ" "${WITH_TESTS:-0}"
 
 # Boot program: A:\OSB\CONF\BOOT names the program the kernel launches (one
 # line). Defaults to SHELL.EXE; OSB_BOOT_PROGRAM overrides the seed at build

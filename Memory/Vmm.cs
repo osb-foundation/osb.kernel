@@ -48,11 +48,23 @@ namespace Osb.Kernel.Memory
         private const int MaxPtFrames = Scheduler.MaxPtFrames;   // 2
 
         // ---- Slot lookup by CR3 ----
-
+        //
+        // Resolves a CR3 to a valid, occupied process slot. Rejects the
+        // console/kernel slot (slot 0), the kernel address space
+        // (AddressSpace.Master), free slots, and any slot that is not Ready or
+        // Zombie. Only a live process with a private address space may be
+        // resolved; this prevents VMM operations on the kernel address space.
         private static int FindSlotByCr3(ulong cr3)
         {
+            if (cr3 == AddressSpace.Master) return -1; // kernel address space
             for (int s = 0; s < Scheduler.Count; s++)
-                if (Scheduler._tasks.cr3[s] == cr3) return s;
+            {
+                if (Scheduler._tasks.cr3[s] != cr3) continue;
+                if (s == Scheduler.Console) continue;    // console/kernel slot
+                if (Scheduler._tasks.state[s] != Layout.TaskReady &&
+                    Scheduler._tasks.state[s] != Layout.TaskZombie) continue; // not occupied
+                return s;
+            }
             return -1;
         }
 
@@ -235,11 +247,12 @@ namespace Osb.Kernel.Memory
                 if (mv < resEnd && va < me) return -1;
             }
 
-            // Remove reservation (compact array).
-            int last = Scheduler._tasks.vmmReserveCount[slot] - 1;
-            if (resIndex != last)
+            // Remove reservation preserving the sorted-by-base invariant.
+            // Shift later entries down rather than swapping with the last, so
+            // the reservation array remains sorted by base address.
+            for (int i = resIndex; i < count - 1; i++)
             {
-                SetReservation(slot, resIndex, ReserveBase(slot, last), ReserveSize(slot, last));
+                SetReservation(slot, i, ReserveBase(slot, i + 1), ReserveSize(slot, i + 1));
             }
             Scheduler._tasks.vmmReserveCount[slot]--;
             return 0;
@@ -280,6 +293,16 @@ namespace Osb.Kernel.Memory
                 if (PhysAliasExists(slot, pagePhys)) return -1;
             }
 
+            // Reject duplicate virtual mappings: every page in the requested
+            // range must be unmapped before any allocation or page-table
+            // change. Validated up front so rollback never needs to undo a
+            // partial overlay of an existing mapping.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                if (SlotMapIndexByVa(slot, pageVa) >= 0) return -1;
+            }
+
             // Capacity: enough mapping records.
             if (Scheduler._tasks.vmmMapCount[slot] + frames > MaxMappings) return -1;
 
@@ -294,12 +317,14 @@ namespace Osb.Kernel.Memory
 
             // At most MaxPdFrames new PD frames and MaxPtFrames new PT frames
             // can be tracked per address space; a single Map call is bounded
-            // by the same capacities.
-            ulong[] newPdFrame = new ulong[MaxPdFrames];
-            int[] newPdPdptIndex = new int[MaxPdFrames];
+            // by the same capacities. stackalloc avoids GC/BCL allocation in
+            // the kernel transaction path.
+            ulong* newPdFrame = stackalloc ulong[MaxPdFrames];
+            int* newPdPdptIndex = stackalloc int[MaxPdFrames];
             int newPdCount = 0;
-            ulong[] newPtFrame = new ulong[MaxPtFrames];
-            int[] newPtPdIndex = new int[MaxPtFrames];
+            ulong* newPtFrame = stackalloc ulong[MaxPtFrames];
+            int* newPtPdIndex = stackalloc int[MaxPtFrames];
+            ulong* newPtParentPd = stackalloc ulong[MaxPtFrames];
             int newPtCount = 0;
 
             // Pre-allocate PD frames for every distinct PDPT slot touched.
@@ -325,15 +350,32 @@ namespace Osb.Kernel.Memory
                 newPdCount++;
             }
 
-            // Pre-allocate PT frames for every distinct PD entry touched.
+            // Pre-allocate PT frames for every distinct (PD entry, parent PD)
+            // pair touched. PT identity includes the parent PD because the same
+            // PD index exists in multiple PD frames across PDPT regions. The
+            // owner PD for each page is resolved from the tracked PD frames or
+            // the PD frames allocated earlier in this call.
             for (int i = 0; i < frames; i++)
             {
                 ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                int pdptIndex = (int)((pageVa >> PdptShift) & PdptIndexMask);
                 int pdIndex = (int)((pageVa >> PdShift) & PdIndexMask);
-                if (FindPtFrame(slot, pdIndex) >= 0) continue; // already present
+                // Resolve the owner PD frame for this page's PD entry.
+                ulong ownerPd = 0;
+                int pdTracked = FindPdFrame(slot, pdptIndex);
+                if (pdTracked >= 0)
+                    ownerPd = PdFramePhys(slot, pdTracked);
+                else
+                {
+                    for (int k = 0; k < newPdCount; k++)
+                        if (newPdPdptIndex[k] == pdptIndex) { ownerPd = newPdFrame[k]; break; }
+                }
+                if (ownerPd == 0) continue; // PD not present (should not happen after PD preallocation)
+                if (FindPtFrame(slot, pdIndex, ownerPd) >= 0) continue; // already present
+                // Already allocated earlier in this call?
                 bool have = false;
                 for (int k = 0; k < newPtCount; k++)
-                    if (newPtPdIndex[k] == pdIndex) { have = true; break; }
+                    if (newPtPdIndex[k] == pdIndex && newPtParentPd[k] == ownerPd) { have = true; break; }
                 if (have) continue;
                 if (Scheduler._tasks.vmmPtFrameCount[slot] + newPtCount >= MaxPtFrames) goto Rollback;
                 if (!PhysicalMemory.TryAllocFrames(1, out ulong ptFrame)) goto Rollback;
@@ -343,6 +385,7 @@ namespace Osb.Kernel.Memory
 #endif
                 newPtFrame[newPtCount] = ptFrame;
                 newPtPdIndex[newPtCount] = pdIndex;
+                newPtParentPd[newPtCount] = ownerPd;
                 newPtCount++;
             }
 
@@ -383,16 +426,17 @@ namespace Osb.Kernel.Memory
                     Scheduler._tasks.vmmPdFrameCount[slot]++;
                 }
 
-                // Resolve (or register) the PT frame for this page.
+                // Resolve (or register) the PT frame for this page. PT identity
+                // includes the parent PD frame.
                 ulong ptFrame;
-                int ptSlotIdx = FindPtFrame(slot, pdIndex);
+                int ptSlotIdx = FindPtFrame(slot, pdIndex, pdFrame);
                 if (ptSlotIdx >= 0)
                     ptFrame = PtFramePhys(slot, ptSlotIdx);
                 else
                 {
                     ptFrame = 0;
                     for (int k = 0; k < newPtCount; k++)
-                        if (newPtPdIndex[k] == pdIndex) { ptFrame = newPtFrame[k]; break; }
+                        if (newPtPdIndex[k] == pdIndex && newPtParentPd[k] == pdFrame) { ptFrame = newPtFrame[k]; break; }
                     if (ptFrame == 0) goto Rollback;
                     // Link PD[pdIndex] -> ptFrame, using the PD frame that owns this PD entry.
                     ulong ownerPd = pdFrame;
@@ -437,16 +481,14 @@ namespace Osb.Kernel.Memory
                 Scheduler._tasks.vmmMapCount[slot]--;
             }
             // Unlink PT frames allocated in this call (reverse order), clearing
-            // the PD[pdIndex] entry that pointed to them, then free the frame.
-            for (int b = newPtCount - 1; b >= 0; b--)
+            // the PD[pdIndex] entry that pointed to them. Only PT frames that
+            // were registered in Phase B need unlinking; frames allocated but
+            // never registered were never linked into page tables.
+            int ptRegistered = Scheduler._tasks.vmmPtFrameCount[slot] - ptFramesBefore;
+            for (int b = ptRegistered - 1; b >= 0; b--)
             {
                 int pdIndex = newPtPdIndex[b];
-                ulong ownerPd = 0;
-                // Find the tracked PT frame record to recover parent PD (it was
-                // just appended at the end of the tracked array).
-                int ptTrackedIdx = Scheduler._tasks.vmmPtFrameCount[slot] - 1 - (newPtCount - 1 - b);
-                if (ptTrackedIdx >= 0 && ptTrackedIdx < MaxPtFrames)
-                    ownerPd = PtFrameParentPd(slot, ptTrackedIdx);
+                ulong ownerPd = PtFrameParentPd(slot, ptFramesBefore + b);
 #if !TEST_HOST
                 if (ownerPd != 0)
                 {
@@ -456,16 +498,15 @@ namespace Osb.Kernel.Memory
                 }
 #endif
             }
-            // Free PT frames allocated in this call.
-            for (int b = Scheduler._tasks.vmmPtFrameCount[slot] - 1; b >= ptFramesBefore; b--)
-            {
-                int idx = slot * MaxPtFrames + b;
-                PhysicalMemory.Free(PtFramePhys(slot, b), 1);
-            }
+            // Free every PT frame allocated in Phase A, exactly once, whether
+            // or not it was registered in Phase B.
+            for (int b = 0; b < newPtCount; b++)
+                PhysicalMemory.Free(newPtFrame[b], 1);
             Scheduler._tasks.vmmPtFrameCount[slot] = ptFramesBefore;
             // Unlink PD frames allocated in this call (reverse order), clearing
             // the PDPT[pdptIndex] entry that pointed to them, then free.
-            for (int b = newPdCount - 1; b >= 0; b--)
+            int pdRegistered = Scheduler._tasks.vmmPdFrameCount[slot] - pdFramesBefore;
+            for (int b = pdRegistered - 1; b >= 0; b--)
             {
                 int pdptIndex = newPdPdptIndex[b];
 #if !TEST_HOST
@@ -475,12 +516,9 @@ namespace Osb.Kernel.Memory
                 D[pdptIndex] = 0UL; // unlink PDPT->PD
 #endif
             }
-            // Free PD frames allocated in this call.
-            for (int b = Scheduler._tasks.vmmPdFrameCount[slot] - 1; b >= pdFramesBefore; b--)
-            {
-                int idx = slot * MaxPdFrames + b;
-                PhysicalMemory.Free(PdFramePhys(slot, b), 1);
-            }
+            // Free every PD frame allocated in Phase A, exactly once.
+            for (int b = 0; b < newPdCount; b++)
+                PhysicalMemory.Free(newPdFrame[b], 1);
             Scheduler._tasks.vmmPdFrameCount[slot] = pdFramesBefore;
             return -1;
         }
@@ -523,7 +561,7 @@ namespace Osb.Kernel.Memory
             if (pdFrameIdx < 0) return;
             ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
             int pdIndex = (int)((va >> PdShift) & PdIndexMask);
-            int ptFrameIdx = FindPtFrame(slot, pdIndex);
+            int ptFrameIdx = FindPtFrame(slot, pdIndex, pdFrame);
             if (ptFrameIdx < 0) return;
             ulong ptFrame = PtFramePhys(slot, ptFrameIdx);
             int ptIndex = (int)((va >> PtShift) & PtIndexMask);
@@ -543,12 +581,15 @@ namespace Osb.Kernel.Memory
             return -1;
         }
 
-        // Find a tracked PT frame serving the given PD entry.
-        private static int FindPtFrame(int slot, int pdIndex)
+        // Find a tracked PT frame serving the given (PD entry, parent PD) pair.
+        // PT identity includes the parent PD because the same PD index exists
+        // in multiple PD frames across PDPT regions.
+        private static int FindPtFrame(int slot, int pdIndex, ulong parentPd)
         {
             int count = Scheduler._tasks.vmmPtFrameCount[slot];
             for (int b = 0; b < count; b++)
-                if (PtFramePdIndex(slot, b) == pdIndex) return b;
+                if (PtFramePdIndex(slot, b) == pdIndex &&
+                    PtFrameParentPd(slot, b) == parentPd) return b;
             return -1;
         }
 
@@ -583,7 +624,7 @@ namespace Osb.Kernel.Memory
         private static ulong EnsurePtFrame(int slot, ulong va, ulong pdFrame)
         {
             int pdIndex = (int)((va >> PdShift) & PdIndexMask);
-            int existing = FindPtFrame(slot, pdIndex);
+            int existing = FindPtFrame(slot, pdIndex, pdFrame);
             if (existing >= 0) return PtFramePhys(slot, existing);
             if (Scheduler._tasks.vmmPtFrameCount[slot] >= MaxPtFrames) return 0;
             if (!PhysicalMemory.TryAllocFrames(1, out ulong ptFrame)) return 0;
@@ -699,7 +740,7 @@ namespace Osb.Kernel.Memory
                 int pdFrameIdx = FindPdFrame(slot, pdptIndex);
                 ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
                 int pdIndex = (int)((pageVa >> PdShift) & PdIndexMask);
-                int ptFrameIdx = FindPtFrame(slot, pdIndex);
+                int ptFrameIdx = FindPtFrame(slot, pdIndex, pdFrame);
                 ulong ptFrame = PtFramePhys(slot, ptFrameIdx);
                 // InstallPte always succeeds (stores a PTE entry); its bool
                 // return is kept for symmetry with Map but is unconditional.

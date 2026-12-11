@@ -403,6 +403,11 @@ t.NameLen = n;
     // exit code and is never confused with failure.
     public static int Reap(int slot, out int code)
     {
+        code = -1; // deterministic failure value when slot is invalid
+        // Validate bounds and eligibility before reading any TaskTable field
+        // indexed by the caller's slot.
+        if (slot < 0 || slot >= Count) return -1;
+        if (slot <= Console) return -1;
         code = _tasks.exitCode[slot];
         if (!Release(slot)) return -1;   // release failure
         return 0;                        // success
@@ -605,6 +610,10 @@ t.NameLen = n;
     // check. If anything is invalid, Release returns false before touching any
     // resource, so the release is atomic.
     //
+    // Maximum range count: 1 user block + 1 initial page-table range +
+    // MaxPdFrames (2) + MaxPtFrames (2) + MaxUserBlocks (8) = 14.
+    // Uses stackalloc so no GC/BCL allocation occurs while the PMM lock is held.
+    //
     // Ranges validated:
     //   1. AddressSpace user block [ublock, ublock + BlockFrames*FrameSize)
     //   2. Initial page-table frames [ptphys, ptphys + 3*FrameSize)
@@ -613,9 +622,10 @@ t.NameLen = n;
     //   5. MEMGROW blocks recorded per slot
     private static bool ReleaseValidateFrames(int slot)
     {
+        const int MaxRanges = 1 + 1 + MaxPdFrames + MaxPtFrames + MaxUserBlocks; // 14
         // Gather (phys, frames) ranges to validate.
-        ulong[] phys = new ulong[8];
-        int[] n = new int[8];
+        ulong* phys = stackalloc ulong[MaxRanges];
+        int* n = stackalloc int[MaxRanges];
         int count = 0;
 
         // 1. AddressSpace user block.

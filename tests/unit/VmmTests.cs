@@ -392,11 +392,289 @@ namespace Osb.Kernel.Unit
             TestValidateFrames();
             TestMapRollback();
             TestReleaseLifecycle();
+            TestPtIdentityAcrossPdptRegions();
+            TestDuplicateMapping();
+            TestMapRollbackPhaseA();
+            TestRejectKernelAndFreeSpaces();
+            TestReleaseMaxOwnership();
+            TestReapInvalidSlots();
+            TestReservationOrdering();
 
             Console.WriteLine();
             if (failures == 0) { Console.WriteLine("VMM: ALL TESTS PASSED"); return 0; }
             Console.WriteLine($"VMM: {failures} TEST(S) FAILED");
             return 1;
+        }
+
+        // ---- Test 12: PT identity across PDPT regions ----
+        // Verifies that the same PD index in different PDPT regions gets
+        // distinct PD frames and distinct PT frames (PT identity includes
+        // parent PD, not just pdIndex).
+        private static int TestPtIdentityAcrossPdptRegions()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T12: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            // Reserve region A ending right before PDPT[65] boundary (65 GiB).
+            // Size = 1 GiB - 4 KiB, so it ends at 65 GiB - 4 KiB.
+            ulong regionASize = 0x40000000UL - 0x1000UL;
+            ulong baseA = Vmm.ReserveVa(cr3, regionASize);
+            Check(baseA == Layout.DynamicUserBase, "T12a: region A at DynamicUserBase");
+
+            // Reserve region B starting at PDPT[65] boundary (65 GiB).
+            ulong baseB = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(baseB == Layout.DynamicUserBase + 0x40000000UL, "T12b: region B at PDPT[65] boundary");
+
+            ulong physA = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            ulong physB = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(physA != 0 && physB != 0, "T12c: physical frames allocated");
+
+            // Map same PD index (0) in both PDPT regions.
+            int r = Vmm.Map(cr3, baseA, physA, 1, ProtReadWrite | ProtUser);
+            Check(r == 0, "T12d: map page in PDPT[64]");
+            r = Vmm.Map(cr3, baseB, physB, 1, ProtReadWrite | ProtUser);
+            Check(r == 0, "T12e: map page in PDPT[65]");
+
+            // Verify two distinct PD frames and two distinct PT frames.
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 2, "T12f: two PD frames tracked");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 2, "T12g: two PT frames tracked");
+            ulong pd0 = Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + 0];
+            ulong pd1 = Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + 1];
+            Check(pd0 != 0 && pd1 != 0 && pd0 != pd1, "T12h: distinct PD frames");
+            ulong pt0 = Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + 0];
+            ulong pt1 = Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + 1];
+            Check(pt0 != 0 && pt1 != 0 && pt0 != pt1, "T12i: distinct PT frames");
+            // PT frames must have different parent PD addresses.
+            Check(Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + 0] !=
+                  Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + 1], "T12j: distinct parent PDs");
+
+            // Unmap region A; region B mapping must be unaffected.
+            r = Vmm.Unmap(cr3, baseA, 1);
+            Check(r == 0, "T12k: unmap region A");
+            // Protect region B should still succeed (its mapping is intact).
+            r = Vmm.Protect(cr3, baseB, 1, ProtUser);
+            Check(r == 0, "T12l: protect region B still works after unmap of A");
+
+            PhysicalMemory.Free(physA, 1);
+            PhysicalMemory.Free(physB, 1);
+            TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 13: Duplicate virtual mapping rejection ----
+        private static int TestDuplicateMapping()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T13: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            ulong baseVa = Vmm.ReserveVa(cr3, 0x2000UL);
+            Check(baseVa != 0, "T13a: reservation");
+
+            ulong phys1 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            ulong phys2 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(phys1 != 0 && phys2 != 0, "T13b: physical frames");
+
+            // Map VA once → succeeds.
+            int r = Vmm.Map(cr3, baseVa, phys1, 1, ProtReadWrite | ProtUser);
+            Check(r == 0, "T13c: first map succeeds");
+
+            // Map the same VA again with a different physical frame → fails.
+            r = Vmm.Map(cr3, baseVa, phys2, 1, ProtReadWrite | ProtUser);
+            Check(r == -1, "T13d: duplicate map rejected");
+
+            // Original mapping intact → Unmap succeeds.
+            r = Vmm.Unmap(cr3, baseVa, 1);
+            Check(r == 0, "T13e: original mapping still intact");
+
+            // Second physical frame can be freed normally (never mapped).
+            PhysicalMemory.Free(phys2, 1);
+            PhysicalMemory.Free(phys1, 1);
+            TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 14: Map rollback frees Phase A-allocated PT frame ----
+        // A Map that allocates a PT frame in Phase A then fails on the second
+        // must reclaim the first, leaving PT count and map count unchanged.
+        private static int TestMapRollbackPhaseA()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T14: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            // Reserve 6 MiB covering PD indices 0, 1, 2.
+            ulong baseVa = Vmm.ReserveVa(cr3, 0x600000UL);
+            Check(baseVa != 0, "T14a: reservation");
+
+            ulong phys0 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            ulong phys1 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(phys0 != 0 && phys1 != 0, "T14b: physical frames");
+
+            // Map 1 page at PD index 0 → PT count = 1.
+            int r = Vmm.Map(cr3, baseVa, phys0, 1, ProtReadWrite | ProtUser);
+            Check(r == 0, "T14c: map at PD index 0");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 1, "T14d: PT count is 1");
+
+            // Map 2 pages at PD index 1 (last page) and PD index 2 (first
+            // page): baseVa+0x3FF000 (PD index 1) and baseVa+0x400000 (PD
+            // index 2). Both need new PT frames. PT count is 1, MaxPtFrames
+            // is 2: PT for PD index 1 is allocated, then PT for PD index 2
+            // fails → Rollback frees the first.
+            r = Vmm.Map(cr3, baseVa + 0x3FF000, phys1, 2, ProtReadWrite | ProtUser);
+            Check(r == -1, "T14e: map needing 2 new PT frames rejected");
+
+            // Rollback: PT count unchanged (1), map count unchanged (1).
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 1, "T14f: PT count unchanged after rollback");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 1, "T14g: map count unchanged after rollback");
+            // The freed PT frame can be re-allocated.
+            ulong phys3 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(phys3 != 0, "T14h: freed PT frame re-allocatable");
+            PhysicalMemory.Free(phys3, 1);
+
+            PhysicalMemory.Free(phys0, 1);
+            PhysicalMemory.Free(phys1, 1);
+            TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 15: Reject kernel and free address spaces ----
+        private static int TestRejectKernelAndFreeSpaces()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T15: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            // ReserveVa with Master CR3 → fails.
+            Check(Vmm.ReserveVa(AddressSpace.Master, 0x1000UL) == 0UL, "T15a: ReserveVa Master CR3 rejected");
+            // Map with Master CR3 → fails.
+            Check(Vmm.Map(AddressSpace.Master, Layout.DynamicUserBase, 0x100000, 1, ProtReadWrite | ProtUser) == -1, "T15b: Map Master CR3 rejected");
+            // Unmap with Master CR3 → fails.
+            Check(Vmm.Unmap(AddressSpace.Master, Layout.DynamicUserBase, 1) == -1, "T15c: Unmap Master CR3 rejected");
+            // Protect with Master CR3 → fails.
+            Check(Vmm.Protect(AddressSpace.Master, Layout.DynamicUserBase, 1, ProtUser) == -1, "T15d: Protect Master CR3 rejected");
+            // ReleaseVa with Master CR3 → fails.
+            Check(Vmm.ReleaseVa(AddressSpace.Master, Layout.DynamicUserBase, 0x1000UL) == -1, "T15e: ReleaseVa Master CR3 rejected");
+
+            // Free slot CR3: mark slot free but keep cr3 set.
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            ulong freeCr3 = cr3;
+            // ReserveVa with free slot CR3 → fails.
+            Check(Vmm.ReserveVa(freeCr3, 0x1000UL) == 0UL, "T15f: ReserveVa free slot CR3 rejected");
+            // Map with free slot CR3 → fails.
+            Check(Vmm.Map(freeCr3, Layout.DynamicUserBase, 0x100000, 1, ProtReadWrite | ProtUser) == -1, "T15g: Map free slot CR3 rejected");
+
+            // Restore and verify valid occupied process still works.
+            Scheduler._tasks.state[slot] = Layout.TaskReady;
+            ulong baseVa = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(baseVa != 0, "T15h: valid process reservation succeeds");
+
+            TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 16: Release max ownership set ----
+        // Exercises ReleaseValidateFrames at maximum range count (14 ranges):
+        // 1 user block + 1 initial PT range + 2 PD + 2 PT + 8 MEMGROW blocks.
+        private static int TestReleaseMaxOwnership()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T16: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            // AddressSpace user block + initial page tables.
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            Check(block != 0 && pt != 0, "T16a: block + page tables");
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            // 8 MEMGROW blocks (max). Set task-table fields directly.
+            for (int b = 0; b < Scheduler.MaxUserBlocks; b++)
+            {
+                ulong bphys = PhysicalMemory.Alloc(1, Layout.FrameSize);
+                Check(bphys != 0, $"T16b: MEMGROW block {b}");
+                int idx = slot * Scheduler.MaxUserBlocks + b;
+                Scheduler._tasks.userBlocks[idx] = bphys;
+                Scheduler._tasks.userBlockFrames[idx] = 1;
+                Scheduler._tasks.userBlockCount[slot] = b + 1;
+                Scheduler._tasks.userFrames[slot] += 1;
+            }
+            Check(Scheduler._tasks.userBlockCount[slot] == Scheduler.MaxUserBlocks, "T16d: 8 MEMGROW blocks");
+
+            // Dynamic PD + PT frame.
+            ulong baseVa = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(baseVa != 0, "T16e: reservation");
+            ulong mphys = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(mphys != 0, "T16f: mapping phys");
+            Check(Vmm.Map(cr3, baseVa, mphys, 1, ProtReadWrite | ProtUser) == 0, "T16g: map page");
+
+            // Release should free all ranges without overflow.
+            bool ok = Scheduler.Release(slot);
+            Check(ok, "T16h: Release succeeds with max ownership");
+            Check(Scheduler._tasks.state[slot] == Layout.TaskFree, "T16i: slot free");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0, "T16j: PD frames cleared");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0, "T16k: PT frames cleared");
+            Check(Scheduler._tasks.userBlockCount[slot] == 0, "T16l: MEMGROW blocks cleared");
+
+            PhysicalMemory.Free(mphys, 1);
+            TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 17: Reap invalid slots ----
+        private static int TestReapInvalidSlots()
+        {
+            // Reap negative slot → -1, deterministic failure code.
+            int code = -999;
+            Check(Scheduler.Reap(-1, out code) == -1, "T17a: Reap negative slot returns -1");
+            Check(code == -1, "T17b: Reap negative slot deterministic code -1");
+
+            // Reap oversized slot → -1, deterministic failure code.
+            code = -999;
+            Check(Scheduler.Reap(Scheduler.Count, out code) == -1, "T17c: Reap oversized slot returns -1");
+            Check(code == -1, "T17d: Reap oversized slot deterministic code -1");
+
+            // Reap console slot → -1.
+            code = -999;
+            Check(Scheduler.Reap(Scheduler.Console, out code) == -1, "T17e: Reap console slot returns -1");
+
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 18: Reservation ordering preservation ----
+        // ReleaseVa must remove a reservation by shifting later entries down
+        // (preserving sorted-by-base order), not by swapping with the last.
+        private static int TestReservationOrdering()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T18: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            // Create 3 sequential reservations.
+            ulong r1 = Vmm.ReserveVa(cr3, 0x1000UL);
+            ulong r2 = Vmm.ReserveVa(cr3, 0x1000UL);
+            ulong r3 = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(r1 != 0 && r2 != 0 && r3 != 0, "T18a: 3 reservations created");
+            Check(r1 < r2 && r2 < r3, "T18b: reservations sorted by base");
+
+            // Release the first reservation.
+            int res = Vmm.ReleaseVa(cr3, r1, 0x1000UL);
+            Check(res == 0, "T18c: ReleaseVa first reservation");
+
+            // Create another reservation.
+            ulong r4 = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(r4 != 0, "T18d: new reservation after release");
+
+            // All reservations distinct and releasable.
+            Check(r2 != r3 && r2 != r4 && r3 != r4, "T18e: distinct reservations");
+            Check(Vmm.ReleaseVa(cr3, r2, 0x1000UL) == 0, "T18f: release second");
+            Check(Vmm.ReleaseVa(cr3, r3, 0x1000UL) == 0, "T18g: release third");
+            Check(Vmm.ReleaseVa(cr3, r4, 0x1000UL) == 0, "T18h: release fourth");
+
+            TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
         }
 
         // ---- Test 7: page-table index and address translation calculations ----

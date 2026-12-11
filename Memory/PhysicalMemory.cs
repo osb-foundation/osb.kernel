@@ -178,8 +178,11 @@ internal static unsafe class PhysicalMemory
         // window may sit above the detected RAM; either way the subtraction
         // below would underflow and the loop would run to the end of memory.
         if (hi <= lo) return;
+        // Round lo down to the frame containing lo; round hi up to the frame
+        // containing hi-1, so partial-frame reservations at either boundary
+        // are fully protected (no frame is split between reserved and free).
         ulong i = (lo - _floor) / Layout.FrameSize;
-        ulong j = (hi - _floor) / Layout.FrameSize;
+        ulong j = (hi - _floor + (ulong)Layout.FrameSize - 1) / Layout.FrameSize;
         if (j > _total) j = _total;
         for (; i < j; i++) Set(i);
     }
@@ -188,8 +191,16 @@ internal static unsafe class PhysicalMemory
 
     private static void Set(ulong i)
     {
-        _frames.bits[i >> 3] |= (byte)(1 << (int)(i & 7));
-        _used++;
+        ulong byteIndex = i >> 3;
+        byte mask = (byte)(1 << (int)(i & 7));
+        // Only increment _used when transitioning from clear to set, so
+        // double-set (e.g. overlapping Reserve calls) cannot corrupt
+        // allocation accounting.
+        if ((_frames.bits[byteIndex] & mask) == 0)
+        {
+            _frames.bits[byteIndex] |= mask;
+            _used++;
+        }
     }
 
     private static void Clear(ulong i) { _frames.bits[i >> 3] &= (byte)~(1 << (int)(i & 7)); }

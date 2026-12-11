@@ -187,6 +187,40 @@ internal static unsafe class PhysicalMemory
         for (; i < j; i++) Set(i);
     }
 
+        // Read-only validation of a physical frame range before release.
+    // Returns true iff every frame in [phys, phys + n*FrameSize) is:
+    //   - 4 KiB aligned (phys)
+    //   - positive count (n > 0)
+    //   - within [_floor, _top) (overflow-checked end)
+    //   - not reserved (pd[2] window or memory-map holes)
+    //   - currently allocated (bitmap bit set)
+    // No mutation: bitmap bits and accounting are untouched.
+    // Used by Scheduler.Release preflight to validate every frame range
+    // before the infallible release phase begins.
+    public static bool ValidateFrames(ulong phys, int n)
+    {
+        if (n <= 0) return false;
+        if (phys % Layout.FrameSize != 0) return false;
+        // Overflow-checked end: phys + n*FrameSize must not overflow ulong
+        // and must not exceed _top.
+        if ((ulong)n > (ulong)Layout.MaxFrames) return false;
+        ulong end = phys + (ulong)n * (ulong)Layout.FrameSize;
+        if (end < phys) return false;              // overflow
+        if (phys < _floor) return false;           // below floor
+        if (end > _top) return false;              // above top
+
+        ulong i = (phys - _floor) / Layout.FrameSize;
+        ulong frameCount = (ulong)n;
+        for (ulong j = 0; j < frameCount; j++)
+        {
+            ulong k = i + j;
+            if (k >= (ulong)_total) return false;  // beyond allocatable frames
+            if (IsReserved(_floor + k * Layout.FrameSize)) return false;
+            if (!IsSet(k)) return false;           // not currently allocated
+        }
+        return true;
+    }
+
     private static bool IsSet(ulong i) { return (_frames.bits[i >> 3] & (byte)(1 << (int)(i & 7))) != 0; }
 
     private static void Set(ulong i)
@@ -286,7 +320,11 @@ internal static unsafe class PhysicalMemory
         SpinLock.Release(cookie);
     }
 
-    private static void FreeLocked(ulong phys, int n)
+    // Lock-free frame reclamation: clears bitmap bits and adjusts accounting.
+    // Assumes the caller already holds the PMM SpinLock; does not acquire it,
+    // so it can be used inside a transaction that already holds the lock
+    // without recursive (deadlocking) acquisition of the non-reentrant lock.
+    internal static void FreeLocked(ulong phys, int n)
     {
         if (n <= 0) return;
         if (phys % Layout.FrameSize != 0) return;            // misaligned: reject

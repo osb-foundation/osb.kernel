@@ -6,10 +6,14 @@
 // done in assembly (osb_switch) and is only ever driven from the timer IRQ.
 
 using System.Runtime;
+using System.Runtime.CompilerServices;
 using Osb.Kernel.Cpu;
 using Osb.Kernel.Hardware;
 using Osb.Kernel.Memory;
-using Osb.Kernel.Storage;
+using Osb.Kernel.Sync;
+#if TEST_HOST
+using Osb.Kernel.Shell;
+#endif
 
 namespace Osb.Kernel.Processes;
 
@@ -50,7 +54,14 @@ internal static unsafe partial class Scheduler
     // never actually free the memory.
     public const int MaxUserBlocks = 8;
 
-    private unsafe struct TaskTable
+    // VMM metadata capacities (MM.2 final contract).
+    // Per-address-space bounded arrays stored in per-slot fixed arrays.
+    public const int MaxReservations = 32;   // VA reservations per address space
+    public const int MaxMappings = 128;      // page mappings per address space
+    public const int MaxPdFrames = 2;        // dynamic PD frames per address space
+    public const int MaxPtFrames = 2;        // dynamic PT frames per address space
+
+    internal unsafe struct TaskTable
     {
         public fixed ulong sp[Count];             // saved kernel SP (osb_switch)
         public fixed ulong pid[Count];            // authoritative 64-bit PID
@@ -87,15 +98,53 @@ internal static unsafe partial class Scheduler
         public fixed ulong userBlocks[Count * MaxUserBlocks];
         public fixed int userBlockFrames[Count * MaxUserBlocks];
         public fixed int userBlockCount[Count];
+        // VMM metadata (MM.2): per-slot bounded tracking arrays. Each slot
+        // owns its own VMM metadata; there is no global registry.
+        // VA reservations: base + size, sorted by base.
+        public fixed ulong vmmReserveBase[Count * MaxReservations];
+        public fixed ulong vmmReserveSize[Count * MaxReservations];
+        public fixed int vmmReserveCount[Count];
+        // Page mappings: VA + phys + prot, one record per 4 KiB page.
+        public fixed ulong vmmMapVa[Count * MaxMappings];
+        public fixed ulong vmmMapPhys[Count * MaxMappings];
+        public fixed byte vmmMapProt[Count * MaxMappings];
+        public fixed int vmmMapCount[Count];
+        // Dynamic page-table frames owned by this address space.
+        public fixed ulong vmmPdFrames[Count * MaxPdFrames];
+        public fixed int vmmPdFrameCount[Count];
+        public fixed ulong vmmPtFrames[Count * MaxPtFrames];
+        public fixed int vmmPtFrameCount[Count];
+        // Index tracking: which PDPT slot each tracked PD frame serves (64..127),
+        // and which PD entry each tracked PT frame serves (0..511).
+        public fixed byte vmmPdPtIndex[Count * MaxPdFrames];
+        public fixed ushort vmmPtPdIndex[Count * MaxPtFrames];
+        // For each tracked PT frame, the physical address of the PD frame that
+        // owns the PD[pdIndex] entry linking into it. Needed to unlink page
+        // tables transactionally and to validate ownership on release.
+        public fixed ulong vmmPtParentPd[Count * MaxPtFrames];
     }
 
     private unsafe struct StackPool { public fixed byte bytes[Count * Layout.StackSize]; }
 
-    private static TaskTable _tasks;
+    internal static TaskTable _tasks;
     private static StackPool _stacks;
     private static int _current;                  // slot currently on the CPU
     private static PidAllocator _pids;            // authoritative PID source
     private static int _foreground;               // foreground job slot, or -1
+
+    // TEST_HOST stubs for test-only access.
+#if TEST_HOST
+    public static ulong CurrentPid { get; set; } = 1;
+    public static void ReleaseUserFrames(int slot) { }
+    public static bool TryFindPid(ulong pid, out int slot)
+    {
+        slot = -1;
+        for (int i = 0; i < Count; i++)
+            if (_tasks.pid[i] == pid && _tasks.state[i] != Layout.TaskFree) { slot = i; return true; }
+        return false;
+    }
+    public static void SetName(int slot, string name) { }
+#endif
 
     // Slot currently on the CPU.
     public static int Current
@@ -134,6 +183,10 @@ internal static unsafe partial class Scheduler
             _tasks.stdinH[i] = -1;
             _tasks.userFrames[i] = 0;
             _tasks.userBlockCount[i] = 0;
+            _tasks.vmmReserveCount[i] = 0;
+            _tasks.vmmMapCount[i] = 0;
+            _tasks.vmmPdFrameCount[i] = 0;
+            _tasks.vmmPtFrameCount[i] = 0;
         }
         // Slot 0 is the shell/console, running on the boot stack in the kernel
         // address space. Its saved SP is captured by the first osb_switch out.
@@ -261,18 +314,69 @@ t.NameLen = n;
 
     // Force-terminate a slot: release its address space and free the slot. Used
     // by KILL and by Ctrl+C on a foreground job.
-    public static void Release(int slot)
+    //
+    // MM.2 lifecycle: performs bounded preflight validation (slot bounds,
+    // occupied state, active-CR3 guard) before any mutation, then an
+    // infallible release phase (IPC cleanup, frame frees via PMM, VMM
+    // metadata cleanup). No metadata is cleared and the slot is not marked
+    // free until all resource cleanup is complete.
+    //
+    // Returns true on success; false if the slot is invalid, protected
+    // (console/kernel), not occupied, or its address space is currently
+    // active (CR3 loaded on this CPU). On false, no resource is freed and
+    // no metadata is modified.
+    public static bool Release(int slot)
     {
-        if (slot <= Console) return;
-        // IPC cleanup first: cancel this process's deliveries, remove its
-        // subscriptions, and destroy its dynamic topics. Runs before the
-        // address space is freed and while the PID is still recorded. No IPC
-        // state survives a terminated process (R3/D22/D24).
+        // ---- Phase 1: Cheap early rejection (no lock, no PMM touch) ----
+        // These guards read only scheduler state and reject obviously-invalid
+        // slots before acquiring the PMM lock. They are NOT authoritative: the
+        // same checks are repeated under the lock (below) because a
+        // context switch could occur between Phase 1 and the critical section.
+        if (slot < 0 || slot >= Count) return false;      // slot bounds
+        if (slot <= Console) return false;                // console/kernel slot
+        if (_tasks.state[slot] != Layout.TaskReady &&
+            _tasks.state[slot] != Layout.TaskZombie)      // not occupied
+            return false;
+        // Active-CR3 guard: cannot release an address space still loaded.
+        if (_tasks.cr3[slot] == _tasks.cr3[Scheduler.Current]) return false;
+
+        // ---- Phase 2: validation + infallible release under one PMM SpinLock ----
+        // The PMM lock is held for the entire transaction, so no context can
+        // mutate the frame bitmap between validation and the final free. Each
+        // *Locked helper below assumes the caller already holds the lock,
+        // avoiding recursive acquisition of the non-reentrant PMM lock. The
+        // previous interrupt state is saved in the cookie by Acquire and
+        // restored (conditionally) by Release — it is never blindly enabled.
+        SpinLock.Acquire(out ulong cookie);
+
+        // Repeat all mutable preconditions under the lock. These are the
+        // authoritative checks: nothing past this point can observe a
+        // concurrently-changed task-table field because IF=0 for the whole
+        // lock-held section on this single-core kernel.
+        if (slot < 0 || slot >= Count) goto Fail;
+        if (slot <= Console) goto Fail;
+        if (_tasks.state[slot] != Layout.TaskReady &&
+            _tasks.state[slot] != Layout.TaskZombie) goto Fail;
+        if (_tasks.cr3[slot] == _tasks.cr3[Scheduler.Current]) goto Fail;
+
+        // Validate every frame range before any frame is freed. A failed
+        // validation leaves all resources and metadata unchanged.
+        if (!ReleaseValidateFrames(slot)) goto Fail;
+
+        // IPC cleanup first: runs before address space freed, while PID recorded.
+        // Ipc.OnProcessExit takes no lock and never calls PMM Alloc/Free, so
+        // calling it while holding the PMM lock cannot recurse or deadlock.
         Ipc.OnProcessExit(_tasks.pid[slot]);
-        AddressSpace.Release(_tasks.ublock[slot], _tasks.ptphys[slot]);
-        // Reclaim additional user frames (MEMGROW blocks) by their recorded
-        // physical bases and reset the per-slot accounting (O8.12 M1).
-        ReleaseUserFrames(slot);
+        // Release the AddressSpace block and initial page-table frames (locked helper).
+        if (_tasks.ublock[slot] != 0) PhysicalMemory.FreeLocked(_tasks.ublock[slot], Layout.BlockFrames);
+        if (_tasks.ptphys[slot] != 0) PhysicalMemory.FreeLocked(_tasks.ptphys[slot], 3);
+        // Release dynamic MM.2 PD/PT frames tracked for this slot (locked helper).
+        VmmReleaseAddressSpaceFramesLocked(slot);
+        // Reclaim MEMGROW blocks by their recorded physical bases (locked helper).
+        ReleaseUserFramesLocked(slot);
+        // Clear per-slot VMM metadata (mappings, reservations, PD/PT tracking).
+        VmmClearSlotMetadata(slot);
+        // Only now mark the slot free and reset task fields.
         _tasks.ublock[slot] = 0;
         _tasks.ptphys[slot] = 0;
         _tasks.cr3[slot] = AddressSpace.Master;
@@ -282,14 +386,26 @@ t.NameLen = n;
         _tasks.fg[slot] = 0;
         SetName(slot, "free");
         if (_foreground == slot) _foreground = -1;
+        SpinLock.Release(cookie);
+        return true;
+
+    Fail:
+        // Under-lock check failed: release the lock with the saved cookie and
+        // return failure without touching any resource or metadata.
+        SpinLock.Release(cookie);
+        return false;
     }
 
     // Reap a zombie: collect its exit code, then release everything.
-    public static int Reap(int slot)
+    // Returns 0 on success with the exit code in `code`; -1 on failure.
+    // Failure means the slot could not be released (invalid, protected,
+    // active CR3, or not occupied). Exit code 0-255 is a legitimate process
+    // exit code and is never confused with failure.
+    public static int Reap(int slot, out int code)
     {
-        int code = _tasks.exitCode[slot];
-        Release(slot);
-        return code;
+        code = _tasks.exitCode[slot];
+        if (!Release(slot)) return -1;   // release failure
+        return 0;                        // success
     }
 
     // The running task leaves: it becomes a zombie (wait/reap collects it) and
@@ -327,7 +443,21 @@ t.NameLen = n;
                 return -7; // EINTR
             }
         }
-        if (_tasks.state[slot] == Layout.TaskZombie) return Reap(slot) & 0xFF;
+        if (_tasks.state[slot] == Layout.TaskZombie)
+        {
+            // Reap failure from this path is provably unreachable: ExitCurrent
+            // switched CR3 away via Preempt before marking the slot Zombie, so
+            // the active-CR3 guard in Release cannot trigger. If it ever
+            // returns -1, treat it as a kernel invariant violation and halt
+            // (existing fatal kernel path), never mapping failure to an exit
+            // code.
+            if (Reap(slot, out int code) != 0)
+            {
+                NativeMethods.cli();
+                for (;;) NativeMethods.hlt_cpu();
+            }
+            return code & 0xFF;
+        }
         return -1;   // vanished (e.g. killed)
     }
 
@@ -361,6 +491,7 @@ t.NameLen = n;
     // Job body: demo. Runs on its slot's kernel stack, prints once per second and
     // sleeps in between. It never yields: the PIT preempts it. Persists until
     // killed or terminated.
+#if !TEST_HOST
     [RuntimeExport("osb_demo_task_main")]
     private static void DemoTaskMain()
     {
@@ -383,10 +514,12 @@ t.NameLen = n;
             NativeMethods.halt(); // sleep until the next interrupt; the PIT schedules the rest
         }
     }
+#endif
 
     // Job body: ring-3 program. The scheduler has already loaded this process's
     // CR3, so Layout.UserBase (0x02000000) is its private block. Drops to CPL3
     // and never comes back (it exits via INT 21h or faults).
+#if !TEST_HOST
     [RuntimeExport("osb_user_task_main")]
     private static void UserTaskMain()
     {
@@ -396,5 +529,143 @@ t.NameLen = n;
         NativeMethods.osb_set_fs(_tasks.fsbase[slot]);
         NativeMethods.osb_enter_user(_tasks.arg[slot], Layout.UserStackTop);
         for (;;) NativeMethods.halt();                              // not reached
+    }
+#endif
+
+    // KernelStackTop — top of a slot's kernel stack (from Scheduler.Tasks.cs).
+    public static ulong KernelStackTop(int slot)
+    {
+        fixed (byte* p = _stacks.bytes)
+            return ((ulong)p + (ulong)slot * Layout.StackSize + Layout.StackSize) & ~(ulong)15;
+    }
+
+    // Standalone entry: acquires the PMM lock, then releases the tracked
+    // PD/PT frames. Safe to call from any context (e.g. test teardown) because
+    // it acquires the lock itself; each frame free goes through FreeLocked so
+    // the lock is held once for the whole loop, not re-acquired per frame.
+    internal static void VmmReleaseAddressSpaceFrames(int slot)
+    {
+        SpinLock.Acquire(out ulong cookie);
+        VmmReleaseAddressSpaceFramesLocked(slot);
+        SpinLock.Release(cookie);
+    }
+
+    // Release the dynamic PD/PT frames tracked for a slot via PMM.
+    // Assumes the caller already holds the PMM SpinLock; uses FreeLocked so
+    // the non-reentrant lock is not acquired recursively. Called only from
+    // Release after the active-CR3 guard has passed.
+    internal static void VmmReleaseAddressSpaceFramesLocked(int slot)
+    {
+        for (int b = 0; b < _tasks.vmmPdFrameCount[slot]; b++)
+        {
+            int idx = slot * MaxPdFrames + b;
+            PhysicalMemory.FreeLocked(_tasks.vmmPdFrames[idx], 1);
+        }
+        _tasks.vmmPdFrameCount[slot] = 0;
+        for (int b = 0; b < _tasks.vmmPtFrameCount[slot]; b++)
+        {
+            int idx = slot * MaxPtFrames + b;
+            PhysicalMemory.FreeLocked(_tasks.vmmPtFrames[idx], 1);
+        }
+        _tasks.vmmPtFrameCount[slot] = 0;
+    }
+
+    // Clear all per-slot VMM metadata arrays (mappings, reservations).
+    // Called after all frame frees complete; pure stores, cannot fail.
+    private static void VmmClearSlotMetadata(int slot)
+    {
+        _tasks.vmmReserveCount[slot] = 0;
+        _tasks.vmmMapCount[slot] = 0;
+        _tasks.vmmPdFrameCount[slot] = 0;
+        _tasks.vmmPtFrameCount[slot] = 0;
+    }
+
+    // Reclaim every MEMGROW block owned by a slot via PMM.
+    // Assumes the caller already holds the PMM SpinLock; uses FreeLocked so
+    // the non-reentrant lock is not acquired recursively. Called only from
+    // Release after the active-CR3 guard has passed. The public standalone
+    // ReleaseUserFrames (Scheduler.Memory.cs) acquires the lock itself.
+    internal static void ReleaseUserFramesLocked(int slot)
+    {
+        if (slot < 0 || slot >= Count) return;
+        int bc = _tasks.userBlockCount[slot];
+        for (int b = 0; b < bc; b++)
+        {
+            int idx = slot * MaxUserBlocks + b;
+            PhysicalMemory.FreeLocked(_tasks.userBlocks[idx], _tasks.userBlockFrames[idx]);
+        }
+        _tasks.userBlockCount[slot] = 0;
+        _tasks.userFrames[slot] = 0;
+    }
+
+    // MM.2 ownership preflight for Release: validate every physical frame
+    // range that Release is about to free, and reject any overlap between the
+    // ranges in the same release transaction. No mutation — purely read-only
+    // validation via PhysicalMemory.ValidateFrames plus a pairwise overlap
+    // check. If anything is invalid, Release returns false before touching any
+    // resource, so the release is atomic.
+    //
+    // Ranges validated:
+    //   1. AddressSpace user block [ublock, ublock + BlockFrames*FrameSize)
+    //   2. Initial page-table frames [ptphys, ptphys + 3*FrameSize)
+    //   3. Dynamic PD frames tracked for the slot
+    //   4. Dynamic PT frames tracked for the slot
+    //   5. MEMGROW blocks recorded per slot
+    private static bool ReleaseValidateFrames(int slot)
+    {
+        // Gather (phys, frames) ranges to validate.
+        ulong[] phys = new ulong[8];
+        int[] n = new int[8];
+        int count = 0;
+
+        // 1. AddressSpace user block.
+        ulong block = _tasks.ublock[slot];
+        if (block != 0) { phys[count] = block; n[count] = Layout.BlockFrames; count++; }
+
+        // 2. Initial page-table frames (PML4 + PDPT + PD0).
+        ulong pt = _tasks.ptphys[slot];
+        if (pt != 0) { phys[count] = pt; n[count] = 3; count++; }
+
+        // 3. Dynamic PD frames.
+        for (int b = 0; b < _tasks.vmmPdFrameCount[slot]; b++)
+        {
+            int idx = slot * MaxPdFrames + b;
+            phys[count] = _tasks.vmmPdFrames[idx]; n[count] = 1; count++;
+        }
+
+        // 4. Dynamic PT frames.
+        for (int b = 0; b < _tasks.vmmPtFrameCount[slot]; b++)
+        {
+            int idx = slot * MaxPtFrames + b;
+            phys[count] = _tasks.vmmPtFrames[idx]; n[count] = 1; count++;
+        }
+
+        // 5. MEMGROW blocks.
+        for (int b = 0; b < _tasks.userBlockCount[slot]; b++)
+        {
+            int idx = slot * MaxUserBlocks + b;
+            phys[count] = _tasks.userBlocks[idx]; n[count] = _tasks.userBlockFrames[idx]; count++;
+        }
+
+        // Validate each range individually.
+        for (int i = 0; i < count; i++)
+        {
+            if (!PhysicalMemory.ValidateFrames(phys[i], n[i])) return false;
+        }
+
+        // Pairwise overlap check: no two ranges may overlap.
+        for (int i = 0; i < count; i++)
+        {
+            ulong aLo = phys[i];
+            ulong aHi = aLo + (ulong)n[i] * Layout.FrameSize;
+            for (int j = i + 1; j < count; j++)
+            {
+                ulong bLo = phys[j];
+                ulong bHi = bLo + (ulong)n[j] * Layout.FrameSize;
+                if (aLo < bHi && bLo < aHi) return false; // overlap
+            }
+        }
+
+        return true;
     }
 }

@@ -1,0 +1,712 @@
+// MM.2 — Virtual Memory Manager Foundation (kernel-internal).
+//
+// Provides page-table map/unmap/protect over the dynamic user virtual range
+// [DynamicUserBase, DynamicUserLimit) = [64 GiB, 128 GiB), backed by
+// per-address-space PDPT[64..127]. All APIs are kernel-internal; no syscall,
+// no ABI change.
+//
+// Ownership: PMM owns physical frames. VMM maps caller-supplied physical
+// frames and never implicitly frees them. Caller must Unmap then
+// PhysicalMemory.Free data frames. VMM allocates page-table (PD/PT) frames
+// from PMM on demand and frees them on address-space destruction.
+//
+// Single-core: TLB invalidation via invlpg on the active address space only;
+// inactive address spaces had their entries flushed by MOV CR3 on the last
+// context switch away. No PCID, no ASID, no SMP.
+
+using Osb.Kernel.Hardware;
+using Osb.Kernel.Memory;
+using Osb.Kernel.Processes;
+
+namespace Osb.Kernel.Memory
+{
+    internal static unsafe class Vmm
+    {
+        // Permission bits a caller may supply. The VMM always sets Present (P).
+        public const byte ProtReadWrite = 0x02;   // x86 PTE R/W bit
+        public const byte ProtUser = 0x04;        // x86 PTE U/S bit
+
+        // PTE flag bits (x86-64, 64-bit entry).
+        private const ulong PtePresent = 0x01UL;
+        private const ulong PteReadWrite = 0x02UL;
+        private const ulong PteUser = 0x04UL;
+
+        // Page-table index extraction for a virtual address.
+        private const int PdptShift = 30;
+        private const int PdShift = 21;
+        private const int PtShift = 12;
+
+        private const int Pml4IndexMask = 0x1FF;
+        private const int PdptIndexMask = 0x1FF;
+        private const int PdIndexMask = 0x1FF;
+        private const int PtIndexMask = 0x1FF;
+
+        // VMM capacity limits (match Scheduler.TaskTable fixed arrays).
+        private const int MaxMappings = Scheduler.MaxMappings;   // 128
+        private const int MaxReservations = Scheduler.MaxReservations; // 32
+        private const int MaxPdFrames = Scheduler.MaxPdFrames;   // 2
+        private const int MaxPtFrames = Scheduler.MaxPtFrames;   // 2
+
+        // ---- Slot lookup by CR3 ----
+
+        private static int FindSlotByCr3(ulong cr3)
+        {
+            for (int s = 0; s < Scheduler.Count; s++)
+                if (Scheduler._tasks.cr3[s] == cr3) return s;
+            return -1;
+        }
+
+        private static bool IsCr3Active(ulong cr3)
+        {
+            return cr3 == Scheduler._tasks.cr3[Scheduler.Current];
+        }
+
+        // ---- Reservation accessors ----
+
+        private static ulong ReserveBase(int slot, int index)
+        {
+            return Scheduler._tasks.vmmReserveBase[slot * MaxReservations + index];
+        }
+
+        private static ulong ReserveSize(int slot, int index)
+        {
+            return Scheduler._tasks.vmmReserveSize[slot * MaxReservations + index];
+        }
+
+        private static void SetReservation(int slot, int index, ulong baseVa, ulong size)
+        {
+            int baseIdx = slot * MaxReservations + index;
+            Scheduler._tasks.vmmReserveBase[baseIdx] = baseVa;
+            Scheduler._tasks.vmmReserveSize[baseIdx] = size;
+        }
+
+        // ---- Mapping accessors ----
+
+        private static ulong MapVa(int slot, int index)
+        {
+            return Scheduler._tasks.vmmMapVa[slot * MaxMappings + index];
+        }
+
+        private static ulong MapPhys(int slot, int index)
+        {
+            return Scheduler._tasks.vmmMapPhys[slot * MaxMappings + index];
+        }
+
+        private static byte MapProt(int slot, int index)
+        {
+            return Scheduler._tasks.vmmMapProt[slot * MaxMappings + index];
+        }
+
+        private static void SetMap(int slot, int index, ulong va, ulong phys, byte prot)
+        {
+            int baseIdx = slot * MaxMappings + index;
+            Scheduler._tasks.vmmMapVa[baseIdx] = va;
+            Scheduler._tasks.vmmMapPhys[baseIdx] = phys;
+            Scheduler._tasks.vmmMapProt[baseIdx] = prot;
+        }
+
+        // ---- PD / PT frame accessors ----
+
+        private static ulong PdFramePhys(int slot, int index)
+        {
+            return Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + index];
+        }
+
+        private static byte PdFramePdptIndex(int slot, int index)
+        {
+            return Scheduler._tasks.vmmPdPtIndex[slot * MaxPdFrames + index];
+        }
+
+        private static void SetPdFrame(int slot, int index, ulong phys, byte pdptIndex)
+        {
+            int baseIdx = slot * MaxPdFrames + index;
+            Scheduler._tasks.vmmPdFrames[baseIdx] = phys;
+            Scheduler._tasks.vmmPdPtIndex[baseIdx] = pdptIndex;
+        }
+
+        private static ulong PtFramePhys(int slot, int index)
+        {
+            return Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + index];
+        }
+
+        private static ushort PtFramePdIndex(int slot, int index)
+        {
+            return Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + index];
+        }
+
+        private static ulong PtFrameParentPd(int slot, int index)
+        {
+            return Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + index];
+        }
+
+        private static void SetPtFrame(int slot, int index, ulong phys, ushort pdIndex, ulong parentPd)
+        {
+            int baseIdx = slot * MaxPtFrames + index;
+            Scheduler._tasks.vmmPtFrames[baseIdx] = phys;
+            Scheduler._tasks.vmmPtPdIndex[baseIdx] = pdIndex;
+            Scheduler._tasks.vmmPtParentPd[baseIdx] = parentPd;
+        }
+
+        // ---- Reservation management ----
+
+        public static ulong ReserveVa(ulong cr3, ulong size)
+        {
+            if (size == 0) return 0UL;
+            if (size % Layout.FrameSize != 0) return 0UL;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return 0UL;
+            if (Scheduler._tasks.vmmReserveCount[slot] >= MaxReservations) return 0UL;
+
+            ulong lo = Layout.DynamicUserBase;
+            ulong hi = Layout.DynamicUserLimit;
+
+            if (size > hi - lo) return 0UL;
+
+            // Case E: no reservations → allocate at DynamicUserBase.
+            if (Scheduler._tasks.vmmReserveCount[slot] == 0)
+                return AllocateReservation(slot, lo, size);
+
+            // Case B: before the first existing reservation.
+            ulong firstBase = ReserveBase(slot, 0);
+            if (size + Layout.DynamicUserMinGuard <= firstBase - lo)
+                return AllocateReservation(slot, lo, size);
+
+            // Case C: between reservations.
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < count - 1; i++)
+            {
+                ulong curEnd = ReserveBase(slot, i) + ReserveSize(slot, i);
+                ulong nextBase = ReserveBase(slot, i + 1);
+                ulong candStart = curEnd + Layout.DynamicUserMinGuard;
+                if (candStart > nextBase) continue;
+                if (size <= nextBase - candStart)
+                    return AllocateReservation(slot, candStart, size);
+            }
+
+            // Case D: after the last reservation (no trailing guard at hi).
+            ulong lastEnd = ReserveBase(slot, count - 1) + ReserveSize(slot, count - 1);
+            if (lastEnd == hi) return 0UL;
+            ulong tailStart = lastEnd + Layout.DynamicUserMinGuard;
+            if (tailStart > hi) return 0UL;
+            if (size <= hi - tailStart)
+                return AllocateReservation(slot, tailStart, size);
+
+            return 0UL;
+        }
+
+        private static ulong AllocateReservation(int slot, ulong baseVa, ulong size)
+        {
+            int idx = slot * MaxReservations + Scheduler._tasks.vmmReserveCount[slot];
+            Scheduler._tasks.vmmReserveBase[idx] = baseVa;
+            Scheduler._tasks.vmmReserveSize[idx] = size;
+            Scheduler._tasks.vmmReserveCount[slot]++;
+            return baseVa;
+        }
+
+        public static int ReleaseVa(ulong cr3, ulong va, ulong size)
+        {
+            if (size == 0) return -1;
+            if (size % Layout.FrameSize != 0) return -1;
+            if (va < Layout.DynamicUserBase || va >= Layout.DynamicUserLimit) return -1;
+            if (size > Layout.DynamicUserLimit - va) return -1;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return -1;
+
+            // Find the reservation matching exactly [va, va + size).
+            int resIndex = -1;
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < count; i++)
+            {
+                ulong rb = ReserveBase(slot, i);
+                ulong rs = ReserveSize(slot, i);
+                if (rb == va && rs == size) { resIndex = i; break; }
+            }
+            if (resIndex < 0) return -1;
+
+            // Reject if any mapping overlaps the reservation interval.
+            ulong resEnd = va + size;
+            int mapCount = Scheduler._tasks.vmmMapCount[slot];
+            for (int i = 0; i < mapCount; i++)
+            {
+                ulong mv = MapVa(slot, i);
+                ulong me = mv + Layout.FrameSize;
+                if (mv < resEnd && va < me) return -1;
+            }
+
+            // Remove reservation (compact array).
+            int last = Scheduler._tasks.vmmReserveCount[slot] - 1;
+            if (resIndex != last)
+            {
+                SetReservation(slot, resIndex, ReserveBase(slot, last), ReserveSize(slot, last));
+            }
+            Scheduler._tasks.vmmReserveCount[slot]--;
+            return 0;
+        }
+
+        // ---- Mapping management ----
+
+        public static int Map(ulong cr3, ulong va, ulong phys, int frames, byte prot)
+        {
+            if (frames <= 0) return -1;
+            if (va % Layout.FrameSize != 0) return -1;
+            if (phys % Layout.FrameSize != 0) return -1;
+            if ((prot & ~(ProtReadWrite | ProtUser)) != 0) return -1;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return -1;
+
+            // Overflow-safe virtual range arithmetic.
+            ulong vaEnd = va + (ulong)frames * Layout.FrameSize;
+            if (vaEnd < va) return -1;
+            if (va < Layout.DynamicUserBase || vaEnd > Layout.DynamicUserLimit) return -1;
+
+            // Physical range overflow check.
+            ulong physEnd = phys + (ulong)frames * Layout.FrameSize;
+            if (physEnd < phys) return -1;
+
+            // All frames must lie within an owned reservation.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                if (!IsVaInReservation(slot, pageVa)) return -1;
+            }
+
+            // No physical alias overlap with any existing mapping.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pagePhys = phys + (ulong)i * Layout.FrameSize;
+                if (PhysAliasExists(slot, pagePhys)) return -1;
+            }
+
+            // Capacity: enough mapping records.
+            if (Scheduler._tasks.vmmMapCount[slot] + frames > MaxMappings) return -1;
+
+            // ---- Allocate-then-commit (MM.2 contract §4) ----
+            // Phase A: allocate every PD/PT frame this call may need, without
+            // linking them into page tables. Record newly allocated frames so
+            // rollback can free them and unlink any entries already written.
+            bool cr3Active = IsCr3Active(cr3);
+            int pdFramesBefore = Scheduler._tasks.vmmPdFrameCount[slot];
+            int ptFramesBefore = Scheduler._tasks.vmmPtFrameCount[slot];
+            int mappingsBefore = Scheduler._tasks.vmmMapCount[slot];
+
+            // At most MaxPdFrames new PD frames and MaxPtFrames new PT frames
+            // can be tracked per address space; a single Map call is bounded
+            // by the same capacities.
+            ulong[] newPdFrame = new ulong[MaxPdFrames];
+            int[] newPdPdptIndex = new int[MaxPdFrames];
+            int newPdCount = 0;
+            ulong[] newPtFrame = new ulong[MaxPtFrames];
+            int[] newPtPdIndex = new int[MaxPtFrames];
+            int newPtCount = 0;
+
+            // Pre-allocate PD frames for every distinct PDPT slot touched.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                int pdptIndex = (int)((pageVa >> PdptShift) & PdptIndexMask);
+                if (pdptIndex < 64) continue; // outside dynamic range (already rejected)
+                if (FindPdFrame(slot, pdptIndex) >= 0) continue; // already present
+                // Already allocated earlier in this call?
+                bool have = false;
+                for (int k = 0; k < newPdCount; k++)
+                    if (newPdPdptIndex[k] == pdptIndex) { have = true; break; }
+                if (have) continue;
+                if (Scheduler._tasks.vmmPdFrameCount[slot] + newPdCount >= MaxPdFrames) goto Rollback;
+                if (!PhysicalMemory.TryAllocFrames(1, out ulong pdFrame)) goto Rollback;
+#if !TEST_HOST
+                byte* pd = (byte*)pdFrame;
+                for (int z = 0; z < Layout.FrameSize; z++) pd[z] = 0;
+#endif
+                newPdFrame[newPdCount] = pdFrame;
+                newPdPdptIndex[newPdCount] = pdptIndex;
+                newPdCount++;
+            }
+
+            // Pre-allocate PT frames for every distinct PD entry touched.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                int pdIndex = (int)((pageVa >> PdShift) & PdIndexMask);
+                if (FindPtFrame(slot, pdIndex) >= 0) continue; // already present
+                bool have = false;
+                for (int k = 0; k < newPtCount; k++)
+                    if (newPtPdIndex[k] == pdIndex) { have = true; break; }
+                if (have) continue;
+                if (Scheduler._tasks.vmmPtFrameCount[slot] + newPtCount >= MaxPtFrames) goto Rollback;
+                if (!PhysicalMemory.TryAllocFrames(1, out ulong ptFrame)) goto Rollback;
+#if !TEST_HOST
+                byte* pt = (byte*)ptFrame;
+                for (int z = 0; z < Layout.FrameSize; z++) pt[z] = 0;
+#endif
+                newPtFrame[newPtCount] = ptFrame;
+                newPtPdIndex[newPtCount] = pdIndex;
+                newPtCount++;
+            }
+
+            // Phase B: commit — link PDPT->PD, link PD->PT, install PTEs,
+            // record mappings. All allocations succeeded above; this phase
+            // only writes page-table entries and metadata.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                ulong pagePhys = phys + (ulong)i * Layout.FrameSize;
+
+                int pdptIndex = (int)((pageVa >> PdptShift) & PdptIndexMask);
+                int pdIndex = (int)((pageVa >> PdShift) & PdIndexMask);
+
+                // Resolve (or register) the PD frame for this page.
+                ulong pdFrame;
+                int pdSlotIdx = FindPdFrame(slot, pdptIndex);
+                if (pdSlotIdx >= 0)
+                    pdFrame = PdFramePhys(slot, pdSlotIdx);
+                else
+                {
+                    // Must be in newPdFrame (allocated in Phase A).
+                    pdFrame = 0;
+                    for (int k = 0; k < newPdCount; k++)
+                        if (newPdPdptIndex[k] == pdptIndex) { pdFrame = newPdFrame[k]; break; }
+                    if (pdFrame == 0) goto Rollback;
+                    // Link PDPT[pdptIndex] -> pdFrame.
+#if !TEST_HOST
+                    ulong pdptFrame = GetPdptFrame(slot);
+                    byte* pdpt = (byte*)pdptFrame;
+                    ulong* D = (ulong*)pdpt;
+                    D[pdptIndex] = pdFrame | 0x7UL;
+#endif
+                    // Track as a tracked PD frame for this address space.
+                    int tIdx = slot * MaxPdFrames + Scheduler._tasks.vmmPdFrameCount[slot];
+                    Scheduler._tasks.vmmPdFrames[tIdx] = pdFrame;
+                    Scheduler._tasks.vmmPdPtIndex[tIdx] = (byte)pdptIndex;
+                    Scheduler._tasks.vmmPdFrameCount[slot]++;
+                }
+
+                // Resolve (or register) the PT frame for this page.
+                ulong ptFrame;
+                int ptSlotIdx = FindPtFrame(slot, pdIndex);
+                if (ptSlotIdx >= 0)
+                    ptFrame = PtFramePhys(slot, ptSlotIdx);
+                else
+                {
+                    ptFrame = 0;
+                    for (int k = 0; k < newPtCount; k++)
+                        if (newPtPdIndex[k] == pdIndex) { ptFrame = newPtFrame[k]; break; }
+                    if (ptFrame == 0) goto Rollback;
+                    // Link PD[pdIndex] -> ptFrame, using the PD frame that owns this PD entry.
+                    ulong ownerPd = pdFrame;
+#if !TEST_HOST
+                    byte* pd = (byte*)ownerPd;
+                    ulong* P = (ulong*)pd;
+                    P[pdIndex] = ptFrame | 0x7UL;
+#endif
+                    int tIdx = slot * MaxPtFrames + Scheduler._tasks.vmmPtFrameCount[slot];
+                    Scheduler._tasks.vmmPtFrames[tIdx] = ptFrame;
+                    Scheduler._tasks.vmmPtPdIndex[tIdx] = (ushort)pdIndex;
+                    Scheduler._tasks.vmmPtParentPd[tIdx] = ownerPd;
+                    Scheduler._tasks.vmmPtFrameCount[slot]++;
+                }
+
+                // Install PTE.
+                if (!InstallPte(ptFrame, pageVa, pagePhys, prot)) goto Rollback;
+
+                // Record mapping.
+                int mi = Scheduler._tasks.vmmMapCount[slot];
+                SetMap(slot, mi, pageVa, pagePhys, prot);
+                Scheduler._tasks.vmmMapCount[slot]++;
+            }
+
+            return 0;
+
+        Rollback:
+            // Remove mappings installed during this call (reverse order).
+            int mappingsInstalled = Scheduler._tasks.vmmMapCount[slot] - mappingsBefore;
+            for (int i = mappingsInstalled - 1; i >= 0; i--)
+            {
+                int mapIdx = mappingsBefore + i;
+                ulong rv = MapVa(slot, mapIdx);
+                ClearPte(slot, rv);
+                if (cr3Active) NativeMethods.osb_invlpg(rv);
+                // Compact: swap with last.
+                int last = Scheduler._tasks.vmmMapCount[slot] - 1;
+                if (mapIdx != last)
+                {
+                    SetMap(slot, mapIdx, MapVa(slot, last), MapPhys(slot, last), MapProt(slot, last));
+                }
+                Scheduler._tasks.vmmMapCount[slot]--;
+            }
+            // Unlink PT frames allocated in this call (reverse order), clearing
+            // the PD[pdIndex] entry that pointed to them, then free the frame.
+            for (int b = newPtCount - 1; b >= 0; b--)
+            {
+                int pdIndex = newPtPdIndex[b];
+                ulong ownerPd = 0;
+                // Find the tracked PT frame record to recover parent PD (it was
+                // just appended at the end of the tracked array).
+                int ptTrackedIdx = Scheduler._tasks.vmmPtFrameCount[slot] - 1 - (newPtCount - 1 - b);
+                if (ptTrackedIdx >= 0 && ptTrackedIdx < MaxPtFrames)
+                    ownerPd = PtFrameParentPd(slot, ptTrackedIdx);
+#if !TEST_HOST
+                if (ownerPd != 0)
+                {
+                    byte* pd = (byte*)ownerPd;
+                    ulong* P = (ulong*)pd;
+                    P[pdIndex] = 0UL; // unlink PD->PT
+                }
+#endif
+            }
+            // Free PT frames allocated in this call.
+            for (int b = Scheduler._tasks.vmmPtFrameCount[slot] - 1; b >= ptFramesBefore; b--)
+            {
+                int idx = slot * MaxPtFrames + b;
+                PhysicalMemory.Free(PtFramePhys(slot, b), 1);
+            }
+            Scheduler._tasks.vmmPtFrameCount[slot] = ptFramesBefore;
+            // Unlink PD frames allocated in this call (reverse order), clearing
+            // the PDPT[pdptIndex] entry that pointed to them, then free.
+            for (int b = newPdCount - 1; b >= 0; b--)
+            {
+                int pdptIndex = newPdPdptIndex[b];
+#if !TEST_HOST
+                ulong pdptFrame = GetPdptFrame(slot);
+                byte* pdpt = (byte*)pdptFrame;
+                ulong* D = (ulong*)pdpt;
+                D[pdptIndex] = 0UL; // unlink PDPT->PD
+#endif
+            }
+            // Free PD frames allocated in this call.
+            for (int b = Scheduler._tasks.vmmPdFrameCount[slot] - 1; b >= pdFramesBefore; b--)
+            {
+                int idx = slot * MaxPdFrames + b;
+                PhysicalMemory.Free(PdFramePhys(slot, b), 1);
+            }
+            Scheduler._tasks.vmmPdFrameCount[slot] = pdFramesBefore;
+            return -1;
+        }
+
+        private static bool IsVaInReservation(int slot, ulong va)
+        {
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < count; i++)
+            {
+                ulong rb = ReserveBase(slot, i);
+                ulong rs = ReserveSize(slot, i);
+                if (va >= rb && va < rb + rs) return true;
+            }
+            return false;
+        }
+
+        private static bool PhysAliasExists(int slot, ulong phys)
+        {
+            int count = Scheduler._tasks.vmmMapCount[slot];
+            for (int i = 0; i < count; i++)
+            {
+                if (MapPhys(slot, i) == phys) return true;
+            }
+            return false;
+        }
+
+        private static int SlotMapIndexByVa(int slot, ulong va)
+        {
+            int count = Scheduler._tasks.vmmMapCount[slot];
+            for (int i = 0; i < count; i++)
+                if (MapVa(slot, i) == va) return i;
+            return -1;
+        }
+
+        private static void ClearPte(int slot, ulong va)
+        {
+            int pdptIndex = (int)((va >> PdptShift) & PdptIndexMask);
+            if (pdptIndex < 64) return;
+            int pdFrameIdx = FindPdFrame(slot, pdptIndex);
+            if (pdFrameIdx < 0) return;
+            ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
+            int pdIndex = (int)((va >> PdShift) & PdIndexMask);
+            int ptFrameIdx = FindPtFrame(slot, pdIndex);
+            if (ptFrameIdx < 0) return;
+            ulong ptFrame = PtFramePhys(slot, ptFrameIdx);
+            int ptIndex = (int)((va >> PtShift) & PtIndexMask);
+#if !TEST_HOST
+            byte* pt = (byte*)ptFrame;
+            ulong* P = (ulong*)pt;
+            P[ptIndex] = 0UL;
+#endif
+        }
+
+        // Find a tracked PD frame serving the given PDPT slot (64..127).
+        private static int FindPdFrame(int slot, int pdptIndex)
+        {
+            int count = Scheduler._tasks.vmmPdFrameCount[slot];
+            for (int b = 0; b < count; b++)
+                if (PdFramePdptIndex(slot, b) == pdptIndex) return b;
+            return -1;
+        }
+
+        // Find a tracked PT frame serving the given PD entry.
+        private static int FindPtFrame(int slot, int pdIndex)
+        {
+            int count = Scheduler._tasks.vmmPtFrameCount[slot];
+            for (int b = 0; b < count; b++)
+                if (PtFramePdIndex(slot, b) == pdIndex) return b;
+            return -1;
+        }
+
+        // Ensure a PD frame exists for the 1 GiB region containing va.
+        private static ulong EnsurePdFrame(int slot, ulong va)
+        {
+            int pdptIndex = (int)((va >> PdptShift) & PdptIndexMask);
+            if (pdptIndex < 64) return 0;
+            // Reuse existing PD frame for this PDPT slot.
+            int existing = FindPdFrame(slot, pdptIndex);
+            if (existing >= 0) return PdFramePhys(slot, existing);
+            // Allocate new PD frame.
+            if (Scheduler._tasks.vmmPdFrameCount[slot] >= MaxPdFrames) return 0;
+            if (!PhysicalMemory.TryAllocFrames(1, out ulong pdFrame)) return 0;
+#if !TEST_HOST
+            byte* pd = (byte*)pdFrame;
+            for (int i = 0; i < Layout.FrameSize; i++) pd[i] = 0;
+            // Point PDPT[pdptIndex] at this PD.
+            ulong pdptFrame = GetPdptFrame(slot);
+            byte* pdpt = (byte*)pdptFrame;
+            ulong* D = (ulong*)pdpt;
+            D[pdptIndex] = pdFrame | 0x7UL;
+#endif
+            int tIdx = slot * MaxPdFrames + Scheduler._tasks.vmmPdFrameCount[slot];
+            Scheduler._tasks.vmmPdFrames[tIdx] = pdFrame;
+            Scheduler._tasks.vmmPdPtIndex[tIdx] = (byte)pdptIndex;
+            Scheduler._tasks.vmmPdFrameCount[slot]++;
+            return pdFrame;
+        }
+
+        // Ensure a PT frame exists for the 2 MiB region containing va.
+        private static ulong EnsurePtFrame(int slot, ulong va, ulong pdFrame)
+        {
+            int pdIndex = (int)((va >> PdShift) & PdIndexMask);
+            int existing = FindPtFrame(slot, pdIndex);
+            if (existing >= 0) return PtFramePhys(slot, existing);
+            if (Scheduler._tasks.vmmPtFrameCount[slot] >= MaxPtFrames) return 0;
+            if (!PhysicalMemory.TryAllocFrames(1, out ulong ptFrame)) return 0;
+#if !TEST_HOST
+            byte* pt = (byte*)ptFrame;
+            for (int i = 0; i < Layout.FrameSize; i++) pt[i] = 0;
+            // Point PD[pdIndex] at this PT.
+            byte* pd = (byte*)pdFrame;
+            ulong* P = (ulong*)pd;
+            P[pdIndex] = ptFrame | 0x7UL;
+#endif
+            int tIdx = slot * MaxPtFrames + Scheduler._tasks.vmmPtFrameCount[slot];
+            Scheduler._tasks.vmmPtFrames[tIdx] = ptFrame;
+            Scheduler._tasks.vmmPtPdIndex[tIdx] = (ushort)pdIndex;
+            Scheduler._tasks.vmmPtFrameCount[slot]++;
+            return ptFrame;
+        }
+
+        private static ulong GetPdptFrame(int slot)
+        {
+            return Scheduler._tasks.ptphys[slot] + Layout.FrameSize;
+        }
+
+        private static bool InstallPte(ulong ptFrame, ulong va, ulong phys, byte prot)
+        {
+            int ptIndex = (int)((va >> PtShift) & PtIndexMask);
+#if !TEST_HOST
+            byte* pt = (byte*)ptFrame;
+            ulong* P = (ulong*)pt;
+            ulong entry = phys | PtePresent;
+            if ((prot & ProtReadWrite) != 0) entry |= PteReadWrite;
+            if ((prot & ProtUser) != 0) entry |= PteUser;
+            P[ptIndex] = entry;
+#endif
+            return true;
+        }
+
+        public static int Unmap(ulong cr3, ulong va, int frames)
+        {
+            if (frames <= 0) return -1;
+            if (va % Layout.FrameSize != 0) return -1;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return -1;
+
+            // All-or-nothing: every requested page must be mapped.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                if (SlotMapIndexByVa(slot, pageVa) < 0) return -1;
+            }
+
+            bool cr3Active = IsCr3Active(cr3);
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                int idx = SlotMapIndexByVa(slot, pageVa);
+                if (idx < 0) return -1;
+                ClearPte(slot, pageVa);
+                if (cr3Active) NativeMethods.osb_invlpg(pageVa);
+                // Compact mapping records.
+                int last = Scheduler._tasks.vmmMapCount[slot] - 1;
+                if (idx != last)
+                {
+                    SetMap(slot, idx, MapVa(slot, last), MapPhys(slot, last), MapProt(slot, last));
+                }
+                Scheduler._tasks.vmmMapCount[slot]--;
+            }
+            return 0;
+        }
+
+        public static int Protect(ulong cr3, ulong va, int frames, byte prot)
+        {
+            if (frames <= 0) return -1;
+            if (va % Layout.FrameSize != 0) return -1;
+            if ((prot & ~(ProtReadWrite | ProtUser)) != 0) return -1;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return -1;
+
+            // ---- Validation phase (no mutation) ----
+            // Every target page must already be mapped; reject before touching
+            // any page table or metadata. Invalid permission bits are rejected
+            // up front as well. Once this loop passes, every page below is
+            // guaranteed mapped and every page-table frame below is tracked.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                if (SlotMapIndexByVa(slot, pageVa) < 0) return -1;
+            }
+
+            // ---- Commit phase (cannot fail after this point) ----
+            // All pages were validated above, so every lookup succeeds and
+            // InstallPte is infallible (it only stores a PTE entry and always
+            // returns true). Metadata stores and invlpg cannot fail. Protect is
+            // therefore all-or-nothing: either every page gets the new
+            // protection, or the call returned -1 before any mutation began.
+            bool cr3Active = IsCr3Active(cr3);
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                int idx = SlotMapIndexByVa(slot, pageVa);
+                // idx >= 0 is guaranteed by the validation phase above.
+                // Modify only RW/U bits; preserve P and structural bits.
+                byte current = MapProt(slot, idx);
+                byte next = (byte)((current & ~(ProtReadWrite | ProtUser)) |
+                                   (prot & (ProtReadWrite | ProtUser)));
+                int baseIdx = slot * MaxMappings + idx;
+                Scheduler._tasks.vmmMapProt[baseIdx] = next;
+                // Reinstall PTE with new permissions using the existing PT frame.
+                ulong phys = MapPhys(slot, idx);
+                int pdptIndex = (int)((pageVa >> PdptShift) & PdptIndexMask);
+                int pdFrameIdx = FindPdFrame(slot, pdptIndex);
+                ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
+                int pdIndex = (int)((pageVa >> PdShift) & PdIndexMask);
+                int ptFrameIdx = FindPtFrame(slot, pdIndex);
+                ulong ptFrame = PtFramePhys(slot, ptFrameIdx);
+                // InstallPte always succeeds (stores a PTE entry); its bool
+                // return is kept for symmetry with Map but is unconditional.
+                InstallPte(ptFrame, pageVa, phys, next);
+                if (cr3Active) NativeMethods.osb_invlpg(pageVa);
+            }
+            return 0;
+        }
+    }
+}

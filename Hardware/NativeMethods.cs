@@ -53,4 +53,7 @@ internal static unsafe partial class NativeMethods
     [DllImport("osbnative")] public static extern ulong osb_userbad_end();
     [DllImport("osbnative")] public static extern ulong osb_spawner_begin();
     [DllImport("osbnative")] public static extern ulong osb_spawner_end();
+    // TLB invalidation: invalidate a single page-table entry for a virtual
+    // address. Called by VMM after modifying PTEs of the active address space.
+    [DllImport("osbnative")] public static extern void osb_invlpg(ulong va);
 }

@@ -255,7 +255,7 @@ t.NameLen = n;
         *(ulong*)b = top;                                   // [FS:0] = TP
         byte* obj = b - Layout.TlsObjectSize;               // tls_CurrentThread
         *(ulong*)obj = Layout.UserTlsHeapEnd;               // combined_limit
-        *(ulong*)(obj + 8) = Layout.UserTlsEnd;             // alloc_ptr (default heap)
+        *(ulong*)(obj + 8) = Layout.UserTlsReservationEnd;  // alloc_ptr (default heap, start of heap arena at end of TLS reservation)
         _tasks.fsbase[slot] = top;
     }
 

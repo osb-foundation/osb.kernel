@@ -123,7 +123,22 @@ fi
 # line). Defaults to SHELL.EXE; OSB_BOOT_PROGRAM overrides the seed at build
 # time (the golden harness instead patches CONF/BOOT per case on a throwaway
 # image copy — see osb.shell/tests/golden/golden.sh patch_boot).
-printf '%s\n' "${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}" > "$OBJ/fs/boot.txt"
+# Any file arguments in OSB_BOOT_PROGRAM that are relative paths are resolved
+# to absolute paths under A:\OSB\BIN\ so that the kernel's default CWD (A:\\),
+# which is the root directory, can find them.
+BOOT_PROGRAM="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
+# Split program and arguments on the first space.
+BOOT_PROG="${BOOT_PROGRAM%% *}"
+if [ "$BOOT_PROG" != "$BOOT_PROGRAM" ]; then
+    BOOT_ARGS="${BOOT_PROGRAM#* }"
+    # Resolve relative arguments to absolute paths under A:\OSB\BIN\
+    case "$BOOT_ARGS" in
+        A:\\*) : ;;            # already absolute
+        *) BOOT_ARGS="A:\\OSB\\BIN\\${BOOT_ARGS}" ;;
+    esac
+    BOOT_PROGRAM="${BOOT_PROG} ${BOOT_ARGS}"
+fi
+printf '%s\n' "$BOOT_PROGRAM" > "$OBJ/fs/boot.txt"
 
 { cat "$OBJ/fs/populate.txt"; printf 'write "%s" /OSB/README.TXT\n' "$OBJ/fs/welcome.txt"; printf 'write "%s" /OSB/CONF/PASSWD\n' "$OBJ/fs/passwd.txt"; printf 'write "%s" /OSB/CONF/SUDOERS\n' "$OBJ/fs/sudoers.txt"; printf 'sif /OSB/TEMP mode 040777\n'; printf 'sif /OSB/CONF/PASSWD mode 0100600\n'; printf 'sif /OSB/CONF/SUDOERS mode 0100600\n'; printf 'write "%s" /OSB/CONF/BOOT\n' "$OBJ/fs/boot.txt"; printf 'write "%s" /OSB/CONF/VERSION.dat\n' "$OBJ/fs/generated-metadata.dat"; [ -f "$OBJ/fs/en-US.i18n" ] && printf 'write "%s" /OSB/I18N/en-US.i18n\n' "$OBJ/fs/en-US.i18n"; [ -f "$OBJ/fs/pt-BR.i18n" ] && printf 'write "%s" /OSB/I18N/pt-BR.i18n\n' "$OBJ/fs/pt-BR.i18n"; } > "$OBJ/fs/populate2.txt"
 dbg debugfs -w -f "$OBJ/fs/populate2.txt" "$OUT_IMG"
@@ -312,6 +327,12 @@ if [[ -d "$KISS_DIR" ]]; then
         dbg debugfs -w -R "write \"$f\" /OSB/BIN/KISS/$name" "$OUT_IMG"
         echo "    staged /OSB/BIN/KISS/$name"
     done
+    # Also stage as KISS.OSL at BIN root so CONF/BOOT can reference it with a
+    # simple absolute path (A:\OSB\BIN\KISS.OSL) without needing a subdirectory.
+    if [[ -f "$KISS_DIR/main.osl" ]]; then
+        dbg debugfs -w -R "write \"$KISS_DIR/main.osl\" /OSB/BIN/KISS.OSL" "$OUT_IMG"
+        echo "    staged /OSB/BIN/KISS.OSL"
+    fi
 fi
 
 # ----- stage the OSLANG.EXE interpreter + Hello World (Card 1.6) -----

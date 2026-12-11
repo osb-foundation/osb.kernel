@@ -9,17 +9,18 @@
        run under the host BCL/physical allocator directly. No QEMU, no
        NativeAOT: runs in <1 s. -->
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Nullable>disable</Nullable>
-    <ImplicitUsings>disable</ImplicitUsings>
-    <LangVersion>latest</LangVersion>
-    <AssemblyName>OsbKernelUnit</AssemblyName>
-    <RootNamespace>Osb.Kernel.Unit</RootNamespace>
-    <IsPackable>false</IsPackable>
-    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <NoWarn>$(NoWarn);CS8603;CS8618;CS8625</NoWarn>
+  <OutputType>Exe</OutputType>
+  <TargetFramework>net10.0</TargetFramework>
+  <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  <Nullable>disable</Nullable>
+  <ImplicitUsings>disable</ImplicitUsings>
+  <LangVersion>latest</LangVersion>
+  <AssemblyName>OsbKernelUnit</AssemblyName>
+  <RootNamespace>Osb.Kernel.Unit</RootNamespace>
+  <IsPackable>false</IsPackable>
+  <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  <NoWarn>$(NoWarn);CS8603;CS8618;CS8625</NoWarn>
+  <DefineConstants>$(DefineConstants);TEST_HOST</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -34,7 +35,11 @@
     <Compile Include="../../Cpu/Syscalls.Ipc.cs" Link="Cpu/Syscalls.Ipc.cs" />
     <Compile Include="../../Memory/Layout.cs" Link="Memory/Layout.cs" />
     <Compile Include="../../Memory/PhysicalMemory.cs" Link="Memory/PhysicalMemory.cs" />
+    <Compile Include="../../Memory/Vmm.cs" Link="Memory/Vmm.cs" />
     <Compile Include="../../Sync/SpinLock.cs" Link="Sync/SpinLock.cs" />
+    <Compile Include="../../Processes/Scheduler.cs" Link="Processes/Scheduler.cs" />
+    <Compile Include="../../Processes/AddressSpace.cs" Link="Processes/AddressSpace.cs" />
+    <Compile Include="../../Cpu/Gdt.cs" Link="Cpu/Gdt.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="SpinLockTests.cs" />
     <Compile Include="AllocatorTests.cs" />
@@ -45,11 +50,14 @@
     <Compile Include="Stubs/Kernel.cs" />
     <Compile Include="Stubs/NativeMethods.cs" />
     <Compile Include="Stubs/IpcTargetState.cs" />
-    <Compile Include="Stubs/Scheduler.cs" />
+    <Compile Remove="Stubs/Scheduler.cs" />
     <Compile Include="Stubs/Pit.cs" />
     <Compile Include="Stubs/Syscalls.Test.cs" />
+    <Compile Include="Stubs/RuntimeExportAttribute.cs" />
+    <Compile Include="Stubs/ConsoleInput.cs" />
     <Compile Include="RegistryTestReset.cs" />
     <Compile Include="LayoutBoundaryTests.cs" />
+    <Compile Include="VmmTests.cs" />
   </ItemGroup>
 
 </Project>

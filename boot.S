@@ -318,6 +318,15 @@ osb_read_cr2:
     movq %cr2, %rax
     ret
 
+/* Invalidate a single page-table entry for a virtual address.
+ * Argument: %rdi = virtual address.
+ * Used by VMM after modifying PTEs of the active address space. */
+.global osb_invlpg
+.type osb_invlpg, @function
+osb_invlpg:
+    invlpg (%rdi)
+    ret
+
 /* Reset via the 8042 keyboard controller (pulse the reset line). */
 .global osb_reboot
 .type osb_reboot, @function

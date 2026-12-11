@@ -334,6 +334,9 @@ internal static class Program
         // ==== MM.0/MM.1 TLS reservation vs heap boundary tests ====
         failures += LayoutBoundaryTests.Run();
 
+        // ==== MM.2 VMM foundation tests ====
+        failures += VmmTests.Run();
+
         // ==== Summary ====
         Console.WriteLine();
         if (failures == 0) { Console.WriteLine("ALL TESTS PASSED"); return 0; }

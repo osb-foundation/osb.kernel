@@ -76,4 +76,31 @@ internal static unsafe class NativeMethods
         if (found == oldVal) *addr = newVal;
         return found;
     }
+
+    // void osb_invlpg(ulong va): TLB invalidation (test stub — no-op on host).
+    public static void osb_invlpg(ulong va)
+    {
+    }
+
+    // Page table root accessors (test stub — return fixed addresses).
+    public static ulong osb_master_pml4() => 0x100000UL;
+    public static ulong osb_master_pdpt() => 0x101000UL;
+    public static ulong osb_master_pd() => 0x102000UL;
+    public static int osb_pd_count() => 64;
+
+    // CPU control primitives (test stub — no-op).
+    public static void cli() { }
+    public static void hlt_cpu() { }
+    public static void halt() { }
+
+    // CR3 / FS base / switch (test stub — no-op).
+    public static void osb_load_cr3(ulong cr3) { }
+    public static void osb_set_fs(ulong fsBase) { }
+    public static void osb_switch(ulong* saveSp, ulong* loadSp) { }
+    public static ulong osb_sched_get_demo_entry() => 0;
+
+    // GDT/TSS primitives (test stub — no-op).
+    public static void osb_lgdt(byte* gdtr) { }
+    public static void osb_reload_segments() { }
+    public static void osb_ltr(ushort selector) { }
 }

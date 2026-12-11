@@ -354,13 +354,17 @@ namespace Osb.Kernel.Unit
             ulong baseVa = Vmm.ReserveVa(cr3, 128UL * Layout.FrameSize);   // 128 pages
             Check(baseVa != 0UL, "T6a: large reservation");
 
+            // Retain caller-owned physical frames so they can be freed after Unmap.
+            ulong[] physFrames = new ulong[128];
             int mapCount = 0;
             for (int i = 0; i < 128; i++)
             {
                 ulong phys = PhysicalMemory.Alloc(1, Layout.FrameSize);
                 if (phys == 0UL) break;
+                physFrames[mapCount] = phys;
                 int r = Vmm.Map(cr3, baseVa + (ulong)i * 0x1000, phys, 1, ProtReadWrite | ProtUser);
                 if (r == 0) mapCount++;
+                else PhysicalMemory.Free(phys, 1); // alloc succeeded but map failed -> free unmapped frame
             }
             Check(mapCount == 128, "T6b: 128 mappings");
 
@@ -372,6 +376,11 @@ namespace Osb.Kernel.Unit
                 Check(r == -1, "T6c: 129th mapping rejected");
                 PhysicalMemory.Free(physLast, 1);
             }
+
+            // Unmap all mapped caller-supplied frames before freeing them.
+            Check(Vmm.Unmap(cr3, baseVa, 128) == 0, "T6d: unmap all 128 pages");
+            for (int i = 0; i < mapCount; i++)
+                PhysicalMemory.Free(physFrames[i], 1);
 
             TeardownSlot(slot);
             return failures == 0 ? 0 : 1;
@@ -398,6 +407,7 @@ namespace Osb.Kernel.Unit
             TestRejectKernelAndFreeSpaces();
             TestReleaseMaxOwnership();
             TestReapInvalidSlots();
+            TestReapZombieOnly();
             TestReservationOrdering();
 
             Console.WriteLine();
@@ -455,6 +465,10 @@ namespace Osb.Kernel.Unit
             // Protect region B should still succeed (its mapping is intact).
             r = Vmm.Protect(cr3, baseB, 1, ProtUser);
             Check(r == 0, "T12l: protect region B still works after unmap of A");
+
+            // Unmap caller-supplied frames before freeing them: VMM never
+            // frees caller-owned data frames.
+            Check(Vmm.Unmap(cr3, baseB, 1) == 0, "T12m: unmap region B");
 
             PhysicalMemory.Free(physA, 1);
             PhysicalMemory.Free(physB, 1);
@@ -528,9 +542,12 @@ namespace Osb.Kernel.Unit
             // Rollback: PT count unchanged (1), map count unchanged (1).
             Check(Scheduler._tasks.vmmPtFrameCount[slot] == 1, "T14f: PT count unchanged after rollback");
             Check(Scheduler._tasks.vmmMapCount[slot] == 1, "T14g: map count unchanged after rollback");
+            // Unmap caller-supplied frame before freeing: VMM never frees
+            // caller-owned data frames.
+            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T14h: unmap phys0");
             // The freed PT frame can be re-allocated.
             ulong phys3 = PhysicalMemory.Alloc(1, Layout.FrameSize);
-            Check(phys3 != 0, "T14h: freed PT frame re-allocatable");
+            Check(phys3 != 0, "T14i: freed PT frame re-allocatable");
             PhysicalMemory.Free(phys3, 1);
 
             PhysicalMemory.Free(phys0, 1);
@@ -574,14 +591,24 @@ namespace Osb.Kernel.Unit
             return failures == 0 ? 0 : 1;
         }
 
-        // ---- Test 16: Release max ownership set ----
+        // ---- Test 16: Release max ownership set (14 ranges) ----
         // Exercises ReleaseValidateFrames at maximum range count (14 ranges):
-        // 1 user block + 1 initial PT range + 2 PD + 2 PT + 8 MEMGROW blocks.
+        // 1 user block + 1 initial PT range + 2 dynamic PD frames + 2 dynamic
+        // PT frames + 8 MEMGROW blocks. Two distinct PDPT regions are used,
+        // each requiring its own dynamic PD and PT frame. Verifies actual PMM
+        // reclamation of all 14 VMM-owned ranges; caller-supplied mapping
+        // frames are NOT freed by VMM cleanup.
         private static int TestReleaseMaxOwnership()
         {
             int slot = SetupSlot();
             if (slot < 0) { Check(false, "T16: setup"); return 1; }
             ulong cr3 = Scheduler._tasks.cr3[slot];
+
+            // SetupSlot allocated a temporary 3-frame ptphys; replace with our own.
+            PhysicalMemory.Free(Scheduler._tasks.ptphys[slot], 3);
+
+            // Capture PMM baseline after SetupSlot's temporary frames are freed.
+            ulong baseline = PhysicalMemory.Used;
 
             // AddressSpace user block + initial page tables.
             ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
@@ -590,11 +617,13 @@ namespace Osb.Kernel.Unit
             Scheduler._tasks.ublock[slot] = block;
             Scheduler._tasks.ptphys[slot] = pt;
 
-            // 8 MEMGROW blocks (max). Set task-table fields directly.
+            // 8 MEMGROW blocks (max). Retain phys bases for post-release validation.
+            ulong[] mgPhys = new ulong[Scheduler.MaxUserBlocks];
             for (int b = 0; b < Scheduler.MaxUserBlocks; b++)
             {
                 ulong bphys = PhysicalMemory.Alloc(1, Layout.FrameSize);
                 Check(bphys != 0, $"T16b: MEMGROW block {b}");
+                mgPhys[b] = bphys;
                 int idx = slot * Scheduler.MaxUserBlocks + b;
                 Scheduler._tasks.userBlocks[idx] = bphys;
                 Scheduler._tasks.userBlockFrames[idx] = 1;
@@ -603,23 +632,83 @@ namespace Osb.Kernel.Unit
             }
             Check(Scheduler._tasks.userBlockCount[slot] == Scheduler.MaxUserBlocks, "T16d: 8 MEMGROW blocks");
 
-            // Dynamic PD + PT frame.
-            ulong baseVa = Vmm.ReserveVa(cr3, 0x1000UL);
-            Check(baseVa != 0, "T16e: reservation");
-            ulong mphys = PhysicalMemory.Alloc(1, Layout.FrameSize);
-            Check(mphys != 0, "T16f: mapping phys");
-            Check(Vmm.Map(cr3, baseVa, mphys, 1, ProtReadWrite | ProtUser) == 0, "T16g: map page");
+            // Two distinct PDPT regions, each requiring its own dynamic PD + PT frame.
+            // Region A at PDPT[64] (64 GiB base), region B at PDPT[65] (65 GiB).
+            ulong regionASize = 0x40000000UL - 0x1000UL; // nearly 1 GiB, ends at 65 GiB - 4 KiB
+            ulong baseA = Vmm.ReserveVa(cr3, regionASize);
+            Check(baseA == Layout.DynamicUserBase, "T16e: region A at DynamicUserBase");
+            ulong baseB = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(baseB == Layout.DynamicUserBase + 0x40000000UL, "T16f: region B at PDPT[65] boundary");
 
-            // Release should free all ranges without overflow.
+            ulong physA = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            ulong physB = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(physA != 0 && physB != 0, "T16g: mapping phys frames");
+
+            Check(Vmm.Map(cr3, baseA, physA, 1, ProtReadWrite | ProtUser) == 0, "T16h: map page in PDPT[64]");
+            Check(Vmm.Map(cr3, baseB, physB, 1, ProtReadWrite | ProtUser) == 0, "T16i: map page in PDPT[65]");
+
+            // Two dynamic PD frames and two dynamic PT frames tracked.
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 2, "T16j: two PD frames tracked");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 2, "T16k: two PT frames tracked");
+
+            // Total ownership ranges: 1 block + 1 ptphys + 2 PD + 2 PT + 8 MEMGROW = 14.
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] + Scheduler._tasks.vmmPtFrameCount[slot] == 4,
+                "T16l: 4 dynamic page-table frames");
+
+            // Capture all 14 owned ranges (phys base + frame count) for
+            // post-release physical validation.
+            ulong[] rangePhys = new ulong[14];
+            int[] rangeFrames = new int[14];
+            int rc = 0;
+            rangePhys[rc] = block; rangeFrames[rc] = Layout.BlockFrames; rc++;            // 1: user block (512)
+            rangePhys[rc] = pt; rangeFrames[rc] = 3; rc++;                                 // 2: initial PT (3)
+            for (int b = 0; b < Scheduler.MaxUserBlocks; b++) {                            // 3-10: 8 MEMGROW (1 each)
+                rangePhys[rc] = mgPhys[b]; rangeFrames[rc] = 1; rc++;
+            }
+            rangePhys[rc] = Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + 0]; rangeFrames[rc] = 1; rc++; // 11: PD #1
+            rangePhys[rc] = Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + 1]; rangeFrames[rc] = 1; rc++; // 12: PD #2
+            rangePhys[rc] = Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + 0]; rangeFrames[rc] = 1; rc++; // 13: PT #1
+            rangePhys[rc] = Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + 1]; rangeFrames[rc] = 1; rc++; // 14: PT #2
+            Check(rc == 14, "T16m: captured 14 ownership ranges");
+
+            // PMM Used before Release: baseline + 527 VMM-owned + 2 caller-supplied.
+            Check(PhysicalMemory.Used == baseline + 527 + 2, "T16n: PMM Used before Release");
+
+            // Unmap caller-supplied data mappings before Release; VMM never
+            // frees caller-owned data frames.
+            Check(Vmm.Unmap(cr3, baseA, 1) == 0, "T16o: unmap region A");
+            Check(Vmm.Unmap(cr3, baseB, 1) == 0, "T16p: unmap region B");
+
+            // Release should free all 14 VMM-owned ranges without overflow.
             bool ok = Scheduler.Release(slot);
-            Check(ok, "T16h: Release succeeds with max ownership");
-            Check(Scheduler._tasks.state[slot] == Layout.TaskFree, "T16i: slot free");
-            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0, "T16j: PD frames cleared");
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0, "T16k: PT frames cleared");
-            Check(Scheduler._tasks.userBlockCount[slot] == 0, "T16l: MEMGROW blocks cleared");
+            Check(ok, "T16q: Release succeeds with max ownership (14 ranges)");
+            Check(Scheduler._tasks.state[slot] == Layout.TaskFree, "T16r: slot free");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0, "T16s: PD frames cleared");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0, "T16t: PT frames cleared");
+            Check(Scheduler._tasks.userBlockCount[slot] == 0, "T16u: MEMGROW blocks cleared");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 0, "T16v: reservations cleared");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0, "T16w: mappings cleared");
 
-            PhysicalMemory.Free(mphys, 1);
-            TeardownSlot(slot);
+            // Verify physical reclamation: every one of the 14 captured ranges
+            // fails ValidateFrames (bitmap bits cleared by Release).
+            for (int i = 0; i < 14; i++)
+                Check(PhysicalMemory.ValidateFrames(rangePhys[i], rangeFrames[i]) == false,
+                    $"T16x: range {i} ({rangeFrames[i]} frames) reclaimed");
+
+            // PMM Used decreased by exactly 527 frames (the VMM-owned ranges).
+            Check(PhysicalMemory.Used == baseline + 2, "T16y: PMM Used after Release retains caller frames");
+
+            // Caller-supplied data frames remain allocated and pass ValidateFrames.
+            Check(PhysicalMemory.ValidateFrames(physA, 1), "T16z: physA still allocated");
+            Check(PhysicalMemory.ValidateFrames(physB, 1), "T16{: physB still allocated");
+
+            // Free caller-supplied frames; Used returns to baseline.
+            PhysicalMemory.Free(physA, 1);
+            PhysicalMemory.Free(physB, 1);
+            Check(PhysicalMemory.Used == baseline, "T16|: PMM Used returns to baseline");
+
+            // Release already freed ublock, ptphys, PD/PT frames and set state to Free.
+            // Do not call TeardownSlot (would double-free ptphys).
             return failures == 0 ? 0 : 1;
         }
 
@@ -643,35 +732,118 @@ namespace Osb.Kernel.Unit
             return failures == 0 ? 0 : 1;
         }
 
-        // ---- Test 18: Reservation ordering preservation ----
+        // ---- Test 19: Reap accepts only Zombie processes ---
+        // Reap on a Ready process returns -1 with deterministic exit code,
+        // leaves the task Ready, and leaves its exit code and resources
+        // unchanged. Reap on a valid Zombie succeeds and returns the exit code.
+        private static int TestReapZombieOnly()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T19: setup"); return 1; }
+
+            // SetupSlot already allocated ptphys (3 frames) and set state=Ready.
+            // Add a user block and an exit code so Release has resources to clean up.
+            Scheduler._tasks.exitCode[slot] = 77;
+            Scheduler._tasks.ublock[slot] = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            Check(Scheduler._tasks.ublock[slot] != 0, "T19x: ublock allocated");
+
+            // Reap on a Ready process → -1, deterministic code -1.
+            int code = -999;
+            Check(Scheduler.Reap(slot, out code) == -1, "T19a: Reap Ready returns -1");
+            Check(code == -1, "T19b: Reap Ready deterministic code -1");
+            // Task remains Ready.
+            Check(Scheduler._tasks.state[slot] == Layout.TaskReady, "T19c: task still Ready after failed Reap");
+            // Exit code unchanged.
+            Check(Scheduler._tasks.exitCode[slot] == 77, "T19d: exit code unchanged after failed Reap");
+            // Resources unchanged.
+            Check(Scheduler._tasks.ublock[slot] != 0, "T19e: ublock unchanged after failed Reap");
+            Check(Scheduler._tasks.ptphys[slot] != 0, "T19f: ptphys unchanged after failed Reap");
+
+            // Transition to Zombie and reap → success with exit code 77.
+            Scheduler._tasks.state[slot] = Layout.TaskZombie;
+            code = -999;
+            Check(Scheduler.Reap(slot, out code) == 0, "T19g: Reap Zombie succeeds");
+            Check(code == 77, "T19h: Reap Zombie returns exit code 77");
+            Check(Scheduler._tasks.state[slot] == Layout.TaskFree, "T19i: reaped slot freed");
+
+            // Release already freed ublock, ptphys, PD/PT frames and set state to Free.
+            // Do not call TeardownSlot (would double-free ptphys).
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 18: Reservation ordering preservation ---
         // ReleaseVa must remove a reservation by shifting later entries down
-        // (preserving sorted-by-base order), not by swapping with the last.
+        // (preserving sorted-by-base order), and AllocateReservation must
+        // insert each new reservation at its correct sorted position by base
+        // address instead of appending blindly. Exercises insertion before
+        // the first, between two existing, and after the last reservation.
         private static int TestReservationOrdering()
         {
             int slot = SetupSlot();
             if (slot < 0) { Check(false, "T18: setup"); return 1; }
             ulong cr3 = Scheduler._tasks.cr3[slot];
 
-            // Create 3 sequential reservations.
+            // --- Insertion before the first existing reservation ---
+            // Reserve R1 and R2, release R1, then reserve in the earlier gap.
             ulong r1 = Vmm.ReserveVa(cr3, 0x1000UL);
             ulong r2 = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(r1 != 0 && r2 != 0, "T18a: R1 and R2 created");
+            Check(r1 < r2, "T18b: R1 < R2");
+            Check(Vmm.ReleaseVa(cr3, r1, 0x1000UL) == 0, "T18c: ReleaseVa R1");
             ulong r3 = Vmm.ReserveVa(cr3, 0x1000UL);
-            Check(r1 != 0 && r2 != 0 && r3 != 0, "T18a: 3 reservations created");
-            Check(r1 < r2 && r2 < r3, "T18b: reservations sorted by base");
+            Check(r3 != 0, "T18d: R3 created after R1 released");
+            Check(r3 == r1, "T18e: R3 reuses R1's earlier gap (insert before first)");
 
-            // Release the first reservation.
-            int res = Vmm.ReleaseVa(cr3, r1, 0x1000UL);
-            Check(res == 0, "T18c: ReleaseVa first reservation");
-
-            // Create another reservation.
+            // --- Insertion between two existing reservations ---
+            // Reserve R4, R5, R6, release R5 (middle), then reserve in the gap.
             ulong r4 = Vmm.ReserveVa(cr3, 0x1000UL);
-            Check(r4 != 0, "T18d: new reservation after release");
+            ulong r5 = Vmm.ReserveVa(cr3, 0x1000UL);
+            ulong r6 = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(r4 != 0 && r5 != 0 && r6 != 0, "T18f: R4, R5, R6 created");
+            Check(r4 < r5 && r5 < r6, "T18g: R4 < R5 < R6");
+            Check(Vmm.ReleaseVa(cr3, r5, 0x1000UL) == 0, "T18h: ReleaseVa R5 (middle)");
+            ulong r7 = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(r7 != 0, "T18i: R7 created after R5 released");
+            Check(r7 == r5, "T18j: R7 reuses R5's middle gap (insert between)");
 
-            // All reservations distinct and releasable.
-            Check(r2 != r3 && r2 != r4 && r3 != r4, "T18e: distinct reservations");
-            Check(Vmm.ReleaseVa(cr3, r2, 0x1000UL) == 0, "T18f: release second");
-            Check(Vmm.ReleaseVa(cr3, r3, 0x1000UL) == 0, "T18g: release third");
-            Check(Vmm.ReleaseVa(cr3, r4, 0x1000UL) == 0, "T18h: release fourth");
+            // --- Insertion after the last existing reservation ---
+            ulong r8 = Vmm.ReserveVa(cr3, 0x1000UL);
+            Check(r8 != 0, "T18k: R8 created (append after last)");
+            Check(r8 > r6 && r8 > r7, "T18l: R8 after R6 and R7");
+
+            // --- Internal invariant checks on the reservation collection ---
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            ulong[] bases = new ulong[count];
+            ulong[] sizes = new ulong[count];
+            for (int i = 0; i < count; i++)
+            {
+                int idx = slot * Scheduler.MaxReservations + i;
+                bases[i] = Scheduler._tasks.vmmReserveBase[idx];
+                sizes[i] = Scheduler._tasks.vmmReserveSize[idx];
+            }
+            // 1. Sorted by base address.
+            for (int i = 1; i < count; i++)
+                Check(bases[i - 1] < bases[i], $"T18m: reservation[{i-1}] < reservation[{i}] sorted");
+            // 2. Non-overlapping with 4 KiB guard between adjacent reservations.
+            for (int i = 1; i < count; i++)
+            {
+                ulong prevEnd = bases[i - 1] + sizes[i - 1];
+                Check(prevEnd + Layout.DynamicUserMinGuard <= bases[i],
+                    $"T18n: 4 KiB guard between reservation[{i-1}] and reservation[{i}]");
+            }
+            // 3. All within the approved dynamic VA range.
+            for (int i = 0; i < count; i++)
+            {
+                Check(bases[i] >= Layout.DynamicUserBase, $"T18o: reservation[{i}] base in range");
+                Check(bases[i] + sizes[i] <= Layout.DynamicUserLimit, $"T18p: reservation[{i}] end in range");
+            }
+
+            // Release all remaining reservations.
+            Check(Vmm.ReleaseVa(cr3, r3, 0x1000UL) == 0, "T18q: release R3");
+            Check(Vmm.ReleaseVa(cr3, r4, 0x1000UL) == 0, "T18r: release R4");
+            Check(Vmm.ReleaseVa(cr3, r6, 0x1000UL) == 0, "T18s: release R6");
+            Check(Vmm.ReleaseVa(cr3, r7, 0x1000UL) == 0, "T18t: release R7");
+            Check(Vmm.ReleaseVa(cr3, r8, 0x1000UL) == 0, "T18u: release R8");
 
             TeardownSlot(slot);
             return failures == 0 ? 0 : 1;
@@ -720,6 +892,9 @@ namespace Osb.Kernel.Unit
             Check(Vmm.Protect(cr3, baseVa, 1, (byte)(ProtUser | 0x80)) == -1, "T8h: Protect PS rejected");
             Check(Vmm.Protect(cr3, baseVa, 1, (byte)(ProtReadWrite | ProtUser | 0x20)) == -1, "T8i: Protect G bit rejected");
 
+            // Unmap caller-supplied frame before freeing: VMM never frees
+            // caller-owned data frames.
+            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T8j: unmap before free");
             PhysicalMemory.Free(phys, 1);
             TeardownSlot(slot);
             return failures == 0 ? 0 : 1;
@@ -804,6 +979,11 @@ namespace Osb.Kernel.Unit
             // PT frame count unchanged (2).
             Check(Scheduler._tasks.vmmPtFrameCount[slot] == 2, "T10i: PT frame count unchanged after rollback");
 
+            // Unmap caller-supplied frames before freeing them: VMM never
+            // frees caller-owned data frames.
+            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T10j: unmap phys0");
+            Check(Vmm.Unmap(cr3, baseVa + 0x200000, 1) == 0, "T10k: unmap phys1");
+
             PhysicalMemory.Free(phys0, 1);
             PhysicalMemory.Free(phys1, 1);
             PhysicalMemory.Free(phys2, 1);
@@ -836,6 +1016,10 @@ namespace Osb.Kernel.Unit
             int pdFramesBefore = Scheduler._tasks.vmmPdFrameCount[slot];
             int ptFramesBefore = Scheduler._tasks.vmmPtFrameCount[slot];
             Check(pdFramesBefore >= 1 && ptFramesBefore >= 1, "T11e: dynamic PD/PT frames tracked");
+
+            // Unmap caller-supplied mapping before Release: VMM never frees
+            // caller-owned data frames.
+            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T11x: unmap before Release");
 
             // Release: preflight validates all frame ranges (block, ptphys, PD, PT).
             bool ok = Scheduler.Release(slot);

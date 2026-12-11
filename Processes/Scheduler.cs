@@ -408,6 +408,9 @@ t.NameLen = n;
         // indexed by the caller's slot.
         if (slot < 0 || slot >= Count) return -1;
         if (slot <= Console) return -1;
+        // Reap accepts only a Zombie task. Reject TaskReady and all other
+        // states before reading exitCode or attempting resource release.
+        if (_tasks.state[slot] != Layout.TaskZombie) return -1;
         code = _tasks.exitCode[slot];
         if (!Release(slot)) return -1;   // release failure
         return 0;                        // success
@@ -622,6 +625,13 @@ t.NameLen = n;
     //   5. MEMGROW blocks recorded per slot
     private static bool ReleaseValidateFrames(int slot)
     {
+        // Reject corrupted metadata counts before writing to fixed-size
+        // stackalloc buffers, preventing a corrupted count from overrunning
+        // the 14-entry range arrays.
+        if (_tasks.vmmPdFrameCount[slot] > MaxPdFrames) return false;
+        if (_tasks.vmmPtFrameCount[slot] > MaxPtFrames) return false;
+        if (_tasks.userBlockCount[slot] > MaxUserBlocks) return false;
+
         const int MaxRanges = 1 + 1 + MaxPdFrames + MaxPtFrames + MaxUserBlocks; // 14
         // Gather (phys, frames) ranges to validate.
         ulong* phys = stackalloc ulong[MaxRanges];

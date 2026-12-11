@@ -177,12 +177,12 @@ namespace Osb.Kernel.Memory
 
             // Case E: no reservations → allocate at DynamicUserBase.
             if (Scheduler._tasks.vmmReserveCount[slot] == 0)
-                return AllocateReservation(slot, lo, size);
+                return AllocateReservation(slot, 0, lo, size);
 
             // Case B: before the first existing reservation.
             ulong firstBase = ReserveBase(slot, 0);
             if (size + Layout.DynamicUserMinGuard <= firstBase - lo)
-                return AllocateReservation(slot, lo, size);
+                return AllocateReservation(slot, 0, lo, size);
 
             // Case C: between reservations.
             int count = Scheduler._tasks.vmmReserveCount[slot];
@@ -193,7 +193,7 @@ namespace Osb.Kernel.Memory
                 ulong candStart = curEnd + Layout.DynamicUserMinGuard;
                 if (candStart > nextBase) continue;
                 if (size <= nextBase - candStart)
-                    return AllocateReservation(slot, candStart, size);
+                    return AllocateReservation(slot, i + 1, candStart, size);
             }
 
             // Case D: after the last reservation (no trailing guard at hi).
@@ -202,16 +202,22 @@ namespace Osb.Kernel.Memory
             ulong tailStart = lastEnd + Layout.DynamicUserMinGuard;
             if (tailStart > hi) return 0UL;
             if (size <= hi - tailStart)
-                return AllocateReservation(slot, tailStart, size);
+                return AllocateReservation(slot, count, tailStart, size);
 
             return 0UL;
         }
 
-        private static ulong AllocateReservation(int slot, ulong baseVa, ulong size)
+        private static ulong AllocateReservation(int slot, int insertIndex, ulong baseVa, ulong size)
         {
-            int idx = slot * MaxReservations + Scheduler._tasks.vmmReserveCount[slot];
-            Scheduler._tasks.vmmReserveBase[idx] = baseVa;
-            Scheduler._tasks.vmmReserveSize[idx] = size;
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            // Shift entries from insertIndex up to count-1 one position up, so
+            // the new reservation lands at insertIndex and the array stays
+            // sorted by base address.
+            for (int i = count - 1; i >= insertIndex; i--)
+            {
+                SetReservation(slot, i + 1, ReserveBase(slot, i), ReserveSize(slot, i));
+            }
+            SetReservation(slot, insertIndex, baseVa, size);
             Scheduler._tasks.vmmReserveCount[slot]++;
             return baseVa;
         }

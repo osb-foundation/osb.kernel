@@ -283,6 +283,7 @@ internal static unsafe class AllocatorTests
         Check(nextB == 0UL || nextB >= 0x2202000UL,
             "BD: alloc skips overlapping-reserved frames (next >= 0x2202000 or exhausted)");
         for (int i = 0; i < allocCountB; i++) PhysicalMemory.Free(allocsB[i], 1);
+        if (nextB != 0) PhysicalMemory.Free(nextB, 1);
 
         Console.WriteLine();
         if (failures == 0) { Console.WriteLine("ALLOCATOR: ALL TESTS PASSED"); return 0; }

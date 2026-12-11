@@ -15,154 +15,14 @@
 set -euo pipefail
 
 # ============================================================================
-# BOOT argument parsing functions (defined first so they can be used early)
-# ============================================================================
-
-# Global arrays used by parsing functions
-BOOT_ARGS_SPLIT=()
-BOOT_ARGS_RESOLVED=()
-
-# Parse arguments preserving boundaries. Split on spaces but keep quoted
-# strings together. Only resolve arguments that look like relative file paths
-# (contain \ or /, or end with .EXE/.OSL/.CONF) and are not switches (starting
-# with -- or /).
-# This function sets the global BOOT_ARGS_SPLIT array.
-parse_boot_args() {
-    local input="$1"
-    BOOT_ARGS_SPLIT=()
-    while [[ -n "$input" ]]; do
-        # Skip leading spaces
-        input="${input# }"
-        if [[ -z "$input" ]]; then break; fi
-
-        # Check for quoted argument
-        if [[ "$input" == \"* ]]; then
-            # Find closing quote - skip opening quote
-            local rest="${input#\"}"
-            local end="${rest%%\"*}"
-            if [[ "$rest" != "$end" ]]; then
-                BOOT_ARGS_SPLIT+=("$end")
-                # Skip closing quote and any following space
-                input="${rest#*\" }"
-                # If the closing quote was at end of string, rest#*\" \" will be same as rest
-                if [[ "$input" == "$rest" ]]; then
-                    input=""
-                fi
-            else
-                # Unterminated quote - treat rest as single arg
-                BOOT_ARGS_SPLIT+=("${input#\"}")
-                input=""
-            fi
-        else
-            # Unquoted argument - split on space
-            local arg="${input%% *}"
-            BOOT_ARGS_SPLIT+=("$arg")
-            if [[ "$input" == *" "* ]]; then
-                input="${input#* }"
-            else
-                input=""
-            fi
-        fi
-    done
-}
-
-# Resolve parsed arguments into absolute paths where appropriate.
-# This function sets the global BOOT_ARGS_RESOLVED array.
-resolve_boot_args() {
-    BOOT_ARGS_RESOLVED=()
-    if [[ ${#BOOT_ARGS_SPLIT[@]} -gt 0 ]]; then
-        for i in "${!BOOT_ARGS_SPLIT[@]}"; do
-            local arg="${BOOT_ARGS_SPLIT[i]}"
-            if [[ $i -eq 0 ]]; then
-                # First argument is the executable - resolve if relative
-                if [[ "$arg" != A:\\* && "$arg" != */* && "$arg" != *.EXE && "$arg" != *.exe && "$arg" != *.OSL && "$arg" != *.osl && "$arg" != *.CONF && "$arg" != *.conf ]]; then
-                    # Doesn't look like a path, leave as-is
-                    BOOT_ARGS_RESOLVED+=("$arg")
-                else
-                    # Looks like a path, resolve if relative
-                    case "$arg" in
-                        A:\\*) BOOT_ARGS_RESOLVED+=("$arg") ;;
-                        *) BOOT_ARGS_RESOLVED+=("A:\\OSB\\BIN\\$arg") ;;
-                    esac
-                fi
-            else
-                # Subsequent arguments: switches (-- or /) are preserved, everything else is a file path
-                if [[ "$arg" == --* ]] || [[ "$arg" == /* ]]; then
-                    BOOT_ARGS_RESOLVED+=("$arg")
-                else
-                    # Looks like a file path - resolve if relative
-                    case "$arg" in
-                        A:\\*) BOOT_ARGS_RESOLVED+=("$arg") ;;
-                        *) BOOT_ARGS_RESOLVED+=("A:\\OSB\\BIN\\$arg") ;;
-                    esac
-                fi
-            fi
-        done
-    fi
-}
-
-# Regression test for BOOT argument parsing
-run_boot_args_tests() {
-    # Regression tests for BOOT argument parsing
-    echo "Running BOOT argument parsing tests..."
-    local failures=0
-    test_boot_args() {
-        local input="$1"
-        local expected="$2"
-        if [[ -z "$input" ]]; then
-            # Empty input should use default
-            local actual="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
-        else
-            parse_boot_args "$input"
-            resolve_boot_args
-            local actual="${BOOT_ARGS_RESOLVED[0]}"
-            for ((i=1; i<${#BOOT_ARGS_RESOLVED[@]}; i++)); do
-                actual="$actual ${BOOT_ARGS_RESOLVED[i]}"
-            done
-        fi
-        if [[ "$actual" == "$expected" ]]; then
-            echo "  PASS: '$input' -> '$actual'"
-        else
-            echo "  FAIL: '$input'"
-            echo "    Expected: '$expected'"
-            echo "    Actual:   '$actual'"
-            ((failures++))
-        fi
-    }
-    test_boot_args "SHELL.EXE" "A:\\OSB\\BIN\\SHELL.EXE"
-    test_boot_args "A:\\OSB\\BIN\\SHELL.EXE" "A:\\OSB\\BIN\\SHELL.EXE"
-    test_boot_args "SHELL.EXE --config startup.conf" "A:\\OSB\\BIN\\SHELL.EXE --config A:\\OSB\\BIN\\startup.conf"
-    test_boot_args "KISS.EXE arg1 arg2" "A:\\OSB\\BIN\\KISS.EXE A:\\OSB\\BIN\\arg1 A:\\OSB\\BIN\\arg2"
-    test_boot_args "SHELL.EXE /path/to/file.conf" "A:\\OSB\\BIN\\SHELL.EXE /path/to/file.conf"
-    test_boot_args "SHELL.EXE \"startup file.conf\"" "A:\\OSB\\BIN\\SHELL.EXE A:\\OSB\\BIN\\startup file.conf"
-    test_boot_args "SHELL.EXE \"config with spaces.conf\"" "A:\\OSB\\BIN\\SHELL.EXE A:\\OSB\\BIN\\config with spaces.conf"
-    test_boot_args "PROG.EXE --flag /path/file" "A:\\OSB\\BIN\\PROG.EXE --flag /path/file"
-    test_boot_args "" "A:\\OSB\\BIN\\SHELL.EXE"  # Default when empty
-    test_boot_args "SHELL.EXE --help" "A:\\OSB\\BIN\\SHELL.EXE --help"
-    test_boot_args "APP.OSL arg1 arg2" "A:\\OSB\\BIN\\APP.OSL A:\\OSB\\BIN\\arg1 A:\\OSB\\BIN\\arg2"
-    test_boot_args "test.conf SHELL.EXE" "A:\\OSB\\BIN\\test.conf A:\\OSB\\BIN\\SHELL.EXE"
-    if [[ $failures -eq 0 ]]; then
-        echo "All BOOT argument tests PASSED"
-    else
-        echo "$failures BOOT argument test(s) FAILED"
-        return 1
-    fi
-}
-
-# ============================================================================
 # Test target handling (early exit to avoid building kernel image)
 # ============================================================================
 
-# Handle test targets early to avoid building kernel image
+# Handle test targets early to avoid building kernel image.
+# No BOOT argument parsing targets here: the image builder must not
+# reinterpret runtime BOOT configuration (see MM.0 Finding A).
+# FormatU64Hex tests live in osb.oslang (see build-oslang.sh).
 case "${1:-}" in
-  test-boot-args)
-    run_boot_args_tests
-    exit 0
-    ;;
-  test-format-hex)
-    echo "FormatU64Hex tests not implemented in kernel build.sh"
-    exit 0
-    ;;
   *)
     # Normal build mode - continue to build steps
     ;;
@@ -304,25 +164,13 @@ fi
 # line). Defaults to SHELL.EXE; OSB_BOOT_PROGRAM overrides the seed at build
 # time (the golden harness instead patches CONF/BOOT per case on a throwaway
 # image copy — see osb.shell/tests/golden/golden.sh patch_boot).
-# Any file arguments in OSB_BOOT_PROGRAM that are relative paths are resolved
-# to absolute paths under A:\OSB\BIN\ so that the kernel's default CWD (A:\\)
-# which is the root directory, can find them.
+# The image builder does NOT reinterpret or rewrite BOOT configuration.
+# Supplied BOOT content is staged verbatim; runtime executable lookup belongs
+# to the OS/runtime and shell, not the image builder.
 BOOT_PROGRAM="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
 
-# Parse and resolve BOOT_PROGRAM
-parse_boot_args "$BOOT_PROGRAM"
-resolve_boot_args
-
-# Rejoin into final BOOT_PROGRAM
-if [[ ${#BOOT_ARGS_RESOLVED[@]} -gt 0 ]]; then
-    BOOT_PROGRAM="${BOOT_ARGS_RESOLVED[0]}"
-    for ((i=1; i<${#BOOT_ARGS_RESOLVED[@]}; i++)); do
-        BOOT_PROGRAM="$BOOT_PROGRAM ${BOOT_ARGS_RESOLVED[i]}"
-    done
-else
-    BOOT_PROGRAM="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
-fi
 printf '%s\n' "$BOOT_PROGRAM" > "$OBJ/fs/boot.txt"
+
 
 { cat "$OBJ/fs/populate.txt"; printf 'write "%s" /OSB/README.TXT\n' "$OBJ/fs/welcome.txt"; printf 'write "%s" /OSB/CONF/PASSWD\n' "$OBJ/fs/passwd.txt"; printf 'write "%s" /OSB/CONF/SUDOERS\n' "$OBJ/fs/sudoers.txt"; printf 'sif /OSB/TEMP mode 040777\n'; printf 'sif /OSB/CONF/PASSWD mode 0100600\n'; printf 'sif /OSB/CONF/SUDOERS mode 0100600\n'; printf 'write "%s" /OSB/CONF/BOOT\n' "$OBJ/fs/boot.txt"; printf 'write "%s" /OSB/CONF/VERSION.dat\n' "$OBJ/fs/generated-metadata.dat"; [ -f "$OBJ/fs/en-US.i18n" ] && printf 'write "%s" /OSB/I18N/en-US.i18n\n' "$OBJ/fs/en-US.i18n"; [ -f "$OBJ/fs/pt-BR.i18n" ] && printf 'write "%s" /OSB/I18N/pt-BR.i18n\n' "$OBJ/fs/pt-BR.i18n"; } > "$OBJ/fs/populate2.txt"
 dbg debugfs -w -f "$OBJ/fs/populate2.txt" "$OUT_IMG"

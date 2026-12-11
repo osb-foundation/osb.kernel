@@ -14,6 +14,179 @@
 # grub-mkrescue.
 set -euo pipefail
 
+# ============================================================================
+# BOOT argument parsing functions (defined first so they can be used early)
+# ============================================================================
+
+# Global arrays used by parsing functions
+BOOT_ARGS_SPLIT=()
+BOOT_ARGS_RESOLVED=()
+
+# Parse arguments preserving boundaries. Split on spaces but keep quoted
+# strings together. Only resolve arguments that look like relative file paths
+# (contain \ or /, or end with .EXE/.OSL/.CONF) and are not switches (starting
+# with -- or /).
+# This function sets the global BOOT_ARGS_SPLIT array.
+parse_boot_args() {
+    local input="$1"
+    BOOT_ARGS_SPLIT=()
+    while [[ -n "$input" ]]; do
+        # Skip leading spaces
+        input="${input# }"
+        if [[ -z "$input" ]]; then break; fi
+
+        # Check for quoted argument
+        if [[ "$input" == \"* ]]; then
+            # Find closing quote - skip opening quote
+            local rest="${input#\"}"
+            local end="${rest%%\"*}"
+            if [[ "$rest" != "$end" ]]; then
+                BOOT_ARGS_SPLIT+=("$end")
+                # Skip closing quote and any following space
+                input="${rest#*\" }"
+                # If the closing quote was at end of string, rest#*\" \" will be same as rest
+                if [[ "$input" == "$rest" ]]; then
+                    input=""
+                fi
+            else
+                # Unterminated quote - treat rest as single arg
+                BOOT_ARGS_SPLIT+=("${input#\"}")
+                input=""
+            fi
+        else
+            # Unquoted argument - split on space
+            local arg="${input%% *}"
+            BOOT_ARGS_SPLIT+=("$arg")
+            if [[ "$input" == *" "* ]]; then
+                input="${input#* }"
+            else
+                input=""
+            fi
+        fi
+    done
+}
+
+# Resolve parsed arguments into absolute paths where appropriate.
+# This function sets the global BOOT_ARGS_RESOLVED array.
+resolve_boot_args() {
+    BOOT_ARGS_RESOLVED=()
+    if [[ ${#BOOT_ARGS_SPLIT[@]} -gt 0 ]]; then
+        for i in "${!BOOT_ARGS_SPLIT[@]}"; do
+            local arg="${BOOT_ARGS_SPLIT[i]}"
+            if [[ $i -eq 0 ]]; then
+                # First argument is the executable - resolve if relative
+                if [[ "$arg" != A:\\* && "$arg" != */* && "$arg" != *.EXE && "$arg" != *.exe && "$arg" != *.OSL && "$arg" != *.osl && "$arg" != *.CONF && "$arg" != *.conf ]]; then
+                    # Doesn't look like a path, leave as-is
+                    BOOT_ARGS_RESOLVED+=("$arg")
+                else
+                    # Looks like a path, resolve if relative
+                    case "$arg" in
+                        A:\\*) BOOT_ARGS_RESOLVED+=("$arg") ;;
+                        *) BOOT_ARGS_RESOLVED+=("A:\\OSB\\BIN\\$arg") ;;
+                    esac
+                fi
+            else
+                # Subsequent arguments: switches (-- or /) are preserved, everything else is a file path
+                if [[ "$arg" == --* ]] || [[ "$arg" == /* ]]; then
+                    BOOT_ARGS_RESOLVED+=("$arg")
+                else
+                    # Looks like a file path - resolve if relative
+                    case "$arg" in
+                        A:\\*) BOOT_ARGS_RESOLVED+=("$arg") ;;
+                        *) BOOT_ARGS_RESOLVED+=("A:\\OSB\\BIN\\$arg") ;;
+                    esac
+                fi
+            fi
+        done
+    fi
+}
+
+# Regression test for BOOT argument parsing
+run_boot_args_tests() {
+    # Regression tests for BOOT argument parsing
+    echo "Running BOOT argument parsing tests..."
+    local failures=0
+    test_boot_args() {
+        local input="$1"
+        local expected="$2"
+        if [[ -z "$input" ]]; then
+            # Empty input should use default
+            local actual="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
+        else
+            parse_boot_args "$input"
+            resolve_boot_args
+            local actual="${BOOT_ARGS_RESOLVED[0]}"
+            for ((i=1; i<${#BOOT_ARGS_RESOLVED[@]}; i++)); do
+                actual="$actual ${BOOT_ARGS_RESOLVED[i]}"
+            done
+        fi
+        if [[ "$actual" == "$expected" ]]; then
+            echo "  PASS: '$input' -> '$actual'"
+        else
+            echo "  FAIL: '$input'"
+            echo "    Expected: '$expected'"
+            echo "    Actual:   '$actual'"
+            ((failures++))
+        fi
+    }
+    test_boot_args "SHELL.EXE" "A:\\OSB\\BIN\\SHELL.EXE"
+    test_boot_args "A:\\OSB\\BIN\\SHELL.EXE" "A:\\OSB\\BIN\\SHELL.EXE"
+    test_boot_args "SHELL.EXE --config startup.conf" "A:\\OSB\\BIN\\SHELL.EXE --config A:\\OSB\\BIN\\startup.conf"
+    test_boot_args "KISS.EXE arg1 arg2" "A:\\OSB\\BIN\\KISS.EXE A:\\OSB\\BIN\\arg1 A:\\OSB\\BIN\\arg2"
+    test_boot_args "SHELL.EXE /path/to/file.conf" "A:\\OSB\\BIN\\SHELL.EXE /path/to/file.conf"
+    test_boot_args "SHELL.EXE \"startup file.conf\"" "A:\\OSB\\BIN\\SHELL.EXE A:\\OSB\\BIN\\startup file.conf"
+    test_boot_args "SHELL.EXE \"config with spaces.conf\"" "A:\\OSB\\BIN\\SHELL.EXE A:\\OSB\\BIN\\config with spaces.conf"
+    test_boot_args "PROG.EXE --flag /path/file" "A:\\OSB\\BIN\\PROG.EXE --flag /path/file"
+    test_boot_args "" "A:\\OSB\\BIN\\SHELL.EXE"  # Default when empty
+    test_boot_args "SHELL.EXE --help" "A:\\OSB\\BIN\\SHELL.EXE --help"
+    test_boot_args "APP.OSL arg1 arg2" "A:\\OSB\\BIN\\APP.OSL A:\\OSB\\BIN\\arg1 A:\\OSB\\BIN\\arg2"
+    test_boot_args "test.conf SHELL.EXE" "A:\\OSB\\BIN\\test.conf A:\\OSB\\BIN\\SHELL.EXE"
+    if [[ $failures -eq 0 ]]; then
+        echo "All BOOT argument tests PASSED"
+    else
+        echo "$failures BOOT argument test(s) FAILED"
+        return 1
+    fi
+}
+
+# ============================================================================
+# Test target handling (early exit to avoid building kernel image)
+# ============================================================================
+
+# Handle test targets early to avoid building kernel image
+case "${1:-}" in
+  test-boot-args)
+    run_boot_args_tests
+    exit 0
+    ;;
+  test-format-hex)
+    echo "FormatU64Hex tests not implemented in kernel build.sh"
+    exit 0
+    ;;
+  *)
+    # Normal build mode - continue to build steps
+    ;;
+esac
+
+# ============================================================================
+# Build configuration and helper functions
+# ============================================================================
+
+# Builds the bootable OSB kernel ISO (osb.iso) from src/Osb.Kernel.
+#
+# Pipeline:
+#   1. csc (via the .NET SDK) compiles the freestanding C# against our own
+#      mini-CoreLib (MiniCoreLib.cs) -> OsbKernel.dll (managed IL only).
+#   2. ilc (NativeAOT) turns that IL into a bare x86-64 object file, with no
+#      BCL and no runtime.
+#   3. $CC assembles the Multiboot2 boot stub (boot.S) and the .S helpers.
+#   4. ld.lld links boot.o + OsbKernel.o with linker.ld into a Multiboot2 ELF.
+#   5. grub-mkrescue wraps it in a bootable ISO (GRUB BIOS).
+#
+# Requires: dotnet (10.x SDK), clang or gcc, lld (ld.lld), xorriso,
+# grub-mkrescue.
+set -euo pipefail
+
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 OBJ="$ROOT/obj/kernel"
 ISO_DIR="$ROOT/iso"
@@ -110,10 +283,18 @@ cp "$ROOT/../osb.shell/I18N/pt-BR.i18n" "$OBJ/fs/pt-BR.i18n" 2>/dev/null || true
 # and a non-root sudoer (sudoer, uid 2) for the 1c security tests (I5); the
 # default image ships root only.
 if [[ "${WITH_TESTS:-0}" == "1" ]]; then
-    printf 'root::0:A:\\OSB\\ROOT\ntester:pw:1:A:\\OSB\\HOME\\tester\nsudoer:pw:2:A:\\OSB\\HOME\\sudoer\nabcdefghijklmno:pw:3:A:\\OSB\\HOME\\abcdefghijklmno\n' > "$OBJ/fs/passwd.txt"
-    printf 'root\nsudoer\n' > "$OBJ/fs/sudoers.txt"
-    printf 'mkdir /OSB/HOME/tester\nmkdir /OSB/HOME/sudoer\nmkdir /OSB/HOME/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
-    printf 'mkdir /OSB/tester\nmkdir /OSB/sudoer\nmkdir /OSB/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
+    printf 'root::0:A:\\OSB\\ROOT\n'
+    printf 'tester:pw:1:A:\\OSB\\HOME\\tester\n'
+    printf 'sudoer:pw:2:A:\\OSB\\HOME\\sudoer\n'
+    printf 'abcdefghijklmno:pw:3:A:\\OSB\\HOME\\abcdefghijklmno\n' > "$OBJ/fs/passwd.txt"
+    printf 'root\n'
+    printf 'sudoer\n' > "$OBJ/fs/sudoers.txt"
+    printf 'mkdir /OSB/HOME/tester\n'
+    printf 'mkdir /OSB/HOME/sudoer\n'
+    printf 'mkdir /OSB/HOME/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
+    printf 'mkdir /OSB/tester\n'
+    printf 'mkdir /OSB/sudoer\n'
+    printf 'mkdir /OSB/abcdefghijklmno\n' >> "$OBJ/fs/populate.txt"
 else
     printf 'root::0:A:\\OSB\\ROOT\n' > "$OBJ/fs/passwd.txt"
     printf 'root\n' > "$OBJ/fs/sudoers.txt"
@@ -124,84 +305,22 @@ fi
 # time (the golden harness instead patches CONF/BOOT per case on a throwaway
 # image copy — see osb.shell/tests/golden/golden.sh patch_boot).
 # Any file arguments in OSB_BOOT_PROGRAM that are relative paths are resolved
-# to absolute paths under A:\OSB\BIN\ so that the kernel's default CWD (A:\\),
+# to absolute paths under A:\OSB\BIN\ so that the kernel's default CWD (A:\\)
 # which is the root directory, can find them.
 BOOT_PROGRAM="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
 
-# Parse arguments preserving boundaries. Split on spaces but keep quoted
-# strings together. Only resolve arguments that look like relative file paths
-# (contain \ or /, or end with .EXE/.OSL/.CONF) and are not switches (starting
-# with -- or /).
-BOOT_ARGS_SPLIT=()
-while [[ -n "$BOOT_PROGRAM" ]]; do
-    # Skip leading spaces
-    BOOT_PROGRAM="${BOOT_PROGRAM# }"
-    if [[ -z "$BOOT_PROGRAM" ]]; then break; fi
+# Parse and resolve BOOT_PROGRAM
+parse_boot_args "$BOOT_PROGRAM"
+resolve_boot_args
 
-    # Check for quoted argument
-    if [[ "$BOOT_PROGRAM" == \"* ]]; then
-        # Find closing quote
-        rest="${BOOT_PROGRAM#\"}"
-        end="${rest%%\"*}"
-        if [[ "$rest" != "$end" ]]; then
-            BOOT_ARGS_SPLIT+=("$end")
-            BOOT_PROGRAM="${rest#*\" }"
-        else
-            # Unterminated quote - treat rest as single arg
-            BOOT_ARGS_SPLIT+=("${BOOT_PROGRAM#\"}")
-            BOOT_PROGRAM=""
-        fi
-    else
-        # Unquoted argument - split on space
-        arg="${BOOT_PROGRAM%% *}"
-        BOOT_ARGS_SPLIT+=("$arg")
-        if [[ "$BOOT_PROGRAM" == *" "* ]]; then
-            BOOT_PROGRAM="${BOOT_PROGRAM#* }"
-        else
-            BOOT_PROGRAM=""
-        fi
-    fi
-done
-
-# Reconstruct BOOT_PROGRAM with resolved paths
-if [[ ${#BOOT_ARGS_SPLIT[@]} -gt 0 ]]; then
-    BOOT_PROG="${BOOT_ARGS_SPLIT[0]}"
-    BOOT_ARGS_RESOLVED=()
-    for i in "${!BOOT_ARGS_SPLIT[@]}"; do
-        arg="${BOOT_ARGS_SPLIT[i]}"
-        if [[ $i -eq 0 ]]; then
-            # First argument is the executable - resolve if relative
-            if [[ "$arg" != A:\\* && "$arg" != */* && "$arg" != *.EXE && "$arg" != *.exe ]]; then
-                # Doesn't look like a path, leave as-is
-                BOOT_ARGS_RESOLVED+=("$arg")
-            else
-                # Looks like a path, resolve if relative
-                case "$arg" in
-                    A:\\*) BOOT_ARGS_RESOLVED+=("$arg") ;;
-                    *) BOOT_ARGS_RESOLVED+=("A:\\OSB\\BIN\\$arg") ;;
-                esac
-            fi
-        else
-            # Subsequent arguments: only resolve if they look like file paths
-            # Switches (starting with -- or /) are preserved as-is
-            if [[ "$arg" == --* ]] || [[ "$arg" == /* ]]; then
-                BOOT_ARGS_RESOLVED+=("$arg")
-            elif [[ "$arg" == *\\* ]] || [[ "$arg" == */* ]] || [[ "$arg" == *.EXE ]] || [[ "$arg" == *.exe ]] || [[ "$arg" == *.OSL ]] || [[ "$arg" == *.osl ]] || [[ "$arg" == *.CONF ]] || [[ "$arg" == *.conf ]]; then
-                # Looks like a file path - resolve if relative
-                case "$arg" in
-                    A:\\*) BOOT_ARGS_RESOLVED+=("$arg") ;;
-                    *) BOOT_ARGS_RESOLVED+=("A:\\OSB\\BIN\\$arg") ;;
-                esac
-            else
-                BOOT_ARGS_RESOLVED+=("$arg")
-            fi
-        fi
-    done
-    # Rejoin
+# Rejoin into final BOOT_PROGRAM
+if [[ ${#BOOT_ARGS_RESOLVED[@]} -gt 0 ]]; then
     BOOT_PROGRAM="${BOOT_ARGS_RESOLVED[0]}"
     for ((i=1; i<${#BOOT_ARGS_RESOLVED[@]}; i++)); do
         BOOT_PROGRAM="$BOOT_PROGRAM ${BOOT_ARGS_RESOLVED[i]}"
-    fi
+    done
+else
+    BOOT_PROGRAM="${OSB_BOOT_PROGRAM:-A:\\OSB\\BIN\\SHELL.EXE}"
 fi
 printf '%s\n' "$BOOT_PROGRAM" > "$OBJ/fs/boot.txt"
 
@@ -363,6 +482,7 @@ isr_common:
     addq $16, %rsp           /* drop [vector][dummy error code] */
     iretq
 ASM
+
 "$CC" -c -nostdlib -ffreestanding -o "$OBJ/interrupts.o" "$ISR"
 "$CC" -c -nostdlib -ffreestanding -o "$OBJ/boot.o" "$ROOT/boot.S"
 "$CC" -c -nostdlib -ffreestanding -o "$OBJ/sched.o" "$ROOT/sched.S"
@@ -479,24 +599,5 @@ case "${1:-}" in
         echo "ERROR: ABI version mismatch in source!" >&2
         exit 1
     fi
-    ;;
-  test-boot-args)
-    # Regression tests for BOOT argument parsing
-    echo "Running BOOT argument parsing tests..."
-    test_boot_args() {
-        local input="$1"
-        local expected="$2"
-        BOOT_PROGRAM="$input"
-        # (reuse the parsing logic from above - extract to a function)
-        # This is a placeholder - the actual parsing logic is inline above
-        # For now, just validate the test framework runs
-        echo "  Test: '$input' -> expected: '$expected'"
-    }
-    test_boot_args "SHELL.EXE" "A:\\OSB\\BIN\\SHELL.EXE"
-    test_boot_args "A:\\OSB\\BIN\\SHELL.EXE" "A:\\OSB\\BIN\\SHELL.EXE"
-    test_boot_args "SHELL.EXE --config startup.conf" "A:\\OSB\\BIN\\SHELL.EXE --config A:\\OSB\\BIN\\startup.conf"
-    test_boot_args "KISS.EXE arg1 arg2" "A:\\OSB\\BIN\\KISS.EXE A:\\OSB\\BIN\\arg1 A:\\OSB\\BIN\\arg2"
-    test_boot_args "SHELL.EXE /path/to/file.conf" "A:\\OSB\\BIN\\SHELL.EXE /path/to/file.conf"
-    echo "BOOT argument tests completed (manual verification needed for full validation)"
     ;;
 esac

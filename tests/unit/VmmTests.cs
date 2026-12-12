@@ -1875,6 +1875,26 @@ namespace Osb.Kernel.Unit
             int preUserBlockCount = Scheduler._tasks.userBlockCount[slot];
             int preRegionCount = Scheduler._tasks.regionCount[slot];
 
+            // Capture per-mapping state for all unrelated mappings.
+            int mappedCount = Scheduler._tasks.vmmMapCount[slot];
+            var mappedVa = new ulong[mappedCount];
+            var mappedPhys = new ulong[mappedCount];
+            var mappedProt = new byte[mappedCount];
+            var mappedPdFrame = new ulong[mappedCount];
+            var mappedPtFrame = new ulong[mappedCount];
+            for (int m = 0; m < mappedCount; m++)
+            {
+                mappedVa[m] = Vmm.MapVa(slot, m);
+                mappedPhys[m] = Vmm.MapPhys(slot, m);
+                mappedProt[m] = Vmm.MapProt(slot, m);
+                int pdptIndex = (int)((mappedVa[m] >> PdptShift) & PdptIndexMask);
+                int pdIndex = (int)((mappedVa[m] >> PdShift) & PdIndexMask);
+                int pdf = FindPdFrame(slot, pdptIndex);
+                mappedPdFrame[m] = pdf >= 0 ? PdFramePhys(slot, pdf) : 0UL;
+                int ptf = pdf >= 0 ? FindPtFrame(slot, pdIndex, PdFramePhys(slot, pdf)) : -1;
+                mappedPtFrame[m] = ptf >= 0 ? PtFramePhys(slot, ptf) : 0UL;
+            }
+
             // Capture the parent hierarchy entries for the unrelated mapping's VA range.
             int prePdptIndex = (int)((resVa >> PdptShift) & PdptIndexMask);
             int prePdIndex = (int)((resVa >> PdShift) & PdIndexMask);
@@ -1898,8 +1918,8 @@ namespace Osb.Kernel.Unit
                 "T25b: no MEMGROW ownership record");
             Check(Scheduler._tasks.regionCount[slot] == 5,
                 "T25b: only initial regions, no MEMGROW region");
-            Check(Scheduler._tasks.vmmMapCount[slot] == 256,
-                "T25b: unrelated mapping intact (256 mappings)");
+            Check(Scheduler._tasks.vmmMapCount[slot] == mappedCount,
+                "T25b: unrelated mapping count intact");
             Check(PhysicalMemory.Used == preUsed,
                 "T25b: PMM Used unchanged — no unrelated frame freed");
             Check(Scheduler._tasks.vmmPtFrameCount[slot] == prePtCount,
@@ -1917,6 +1937,35 @@ namespace Osb.Kernel.Unit
                 "T25b: parent PD entry still present");
             Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + prePdptIndex] != 0,
                 "T25b: PDPT entry still present");
+
+            // Per-mapping integrity: verify each unrelated mapping individually.
+            Check(Scheduler._tasks.vmmMapCount[slot] == mappedCount,
+                "T25b: same number of mapping records after MEMGROW rejection");
+            for (int m = 0; m < mappedCount; m++)
+            {
+                // Verify each VA remains present at its original index.
+                Check(Vmm.MapVa(slot, m) == mappedVa[m],
+                    $"T25b: mapping {m} VA unchanged");
+                // Verify each VA still maps to its original physical frame.
+                Check(Vmm.MapPhys(slot, m) == mappedPhys[m],
+                    $"T25b: mapping {m} physical frame unchanged");
+                // Verify each mapping retains its original permissions.
+                Check(Vmm.MapProt(slot, m) == mappedProt[m],
+                    $"T25b: mapping {m} permissions unchanged");
+                // Verify PT/PD associations remain correct.
+                int pdptIndex = (int)((mappedVa[m] >> PdptShift) & PdptIndexMask);
+                int pdIndex = (int)((mappedVa[m] >> PdShift) & PdIndexMask);
+                int pdf = FindPdFrame(slot, pdptIndex);
+                Check(pdf >= 0, $"T25b: mapping {m} parent PD frame still tracked");
+                Check(PdFramePhys(slot, pdf) == mappedPdFrame[m],
+                    $"T25b: mapping {m} parent PD physical frame unchanged");
+                int ptf = FindPtFrame(slot, pdIndex, PdFramePhys(slot, pdf));
+                Check(ptf >= 0, $"T25b: mapping {m} PT frame still tracked");
+                Check(PtFramePhys(slot, ptf) == mappedPtFrame[m],
+                    $"T25b: mapping {m} PT physical frame unchanged");
+                Check(PtFrameParentPd(slot, ptf) == mappedPdFrame[m],
+                    $"T25b: mapping {m} PT parent PD association unchanged");
+            }
 
             // ---- T25c: Remove unrelated mapping, then all 8 segments succeed ---
             int unmapR = Vmm.Unmap(cr3, resVa, 256);
@@ -2014,6 +2063,8 @@ namespace Osb.Kernel.Unit
                 if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
             if (slot < 0) { Check(false, "T26: no free slot"); return 1; }
             if (slot < 4) { Check(false, $"T26: slot {slot} too low for high-slot test"); return 1; }
+
+            ulong baselineUsed = PhysicalMemory.Used;
 
             // Allocate block + 3 page-table frames (same as SetupSlot).
             ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
@@ -2156,6 +2207,16 @@ namespace Osb.Kernel.Unit
                 "T26f: PD frames released after reclamation");
 
             // ---- T26g: Slot metadata cleanup and reuse ---
+            // Free caller-owned data frames exactly once. VMM never frees
+            // caller-owned frames; Unmap/UnmapAndReleaseTables only release
+            // PT/PD table frames, not the data backing them.
+            for (int i = 0; i < segCount; i++)
+            {
+                PhysicalMemory.Free(segPhys[i], 512);
+            }
+            // phys2 is a separate allocation (replacement for segment 2),
+            // freed exactly once — not through any user-block path.
+            PhysicalMemory.Free(phys2, 512);
             // Free all tracked PT/PD frames exactly once.
             for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
                 PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
@@ -2184,6 +2245,37 @@ namespace Osb.Kernel.Unit
             Scheduler._tasks.ublock[slot] = 0;
             Scheduler._tasks.ptphys[slot] = 0;
             Scheduler.Current = 0;
+
+            // PMM baseline: all caller-owned data frames freed, no leak.
+            Check(PhysicalMemory.Used == baselineUsed,
+                "T26g: PMM Used back to baseline — no data-frame leak");
+            // All metadata zeroed.
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0,
+                "T26g: mapping count zero");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 0,
+                "T26g: reservation count zero");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0,
+                "T26g: PT frame count zero");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0,
+                "T26g: PD frame count zero");
+            Check(Scheduler._tasks.vmmArenaReserved[slot] == 0,
+                "T26g: arena reserved zero");
+            Check(Scheduler._tasks.vmmArenaBaseVa[slot] == 0UL,
+                "T26g: arena base VA zero");
+            Check(Scheduler._tasks.userBlockCount[slot] == 0,
+                "T26g: user block count zero");
+            Check(Scheduler._tasks.regionCount[slot] == 0,
+                "T26g: region count zero");
+            // TEST_HOST hierarchy fields cleared.
+            for (int p = 0; p < 512; p++)
+                Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == 0,
+                    "T26g: PDPT entry cleared");
+            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++)
+                Check(Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] == 0,
+                    "T26g: PD entry cleared");
+            // Slot is free and immediately reusable.
+            Check(Scheduler._tasks.state[slot] == Layout.TaskFree,
+                "T26g: slot state TaskFree");
 
             // Verify slot can be reused immediately.
             int slot2 = SetupSlot();

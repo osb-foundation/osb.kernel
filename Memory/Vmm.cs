@@ -94,17 +94,17 @@ namespace Osb.Kernel.Memory
 
         // ---- Mapping accessors ----
 
-        private static ulong MapVa(int slot, int index)
+        internal static ulong MapVa(int slot, int index)
         {
             return Scheduler._tasks.vmmMapVa[slot * MaxMappings + index];
         }
 
-        private static ulong MapPhys(int slot, int index)
+        internal static ulong MapPhys(int slot, int index)
         {
             return Scheduler._tasks.vmmMapPhys[slot * MaxMappings + index];
         }
 
-        private static byte MapProt(int slot, int index)
+        internal static byte MapProt(int slot, int index)
         {
             return Scheduler._tasks.vmmMapProt[slot * MaxMappings + index];
         }

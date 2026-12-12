@@ -96,8 +96,19 @@ internal static unsafe partial class Scheduler
         SeedSlot(slot, NativeMethods.osb_sched_get_user_entry(), name, Layout.KindUser,
             _tasks.sessionId[_current], _tasks.realUid[_current],
             _tasks.uid[_current], _tasks.gid[_current]);
-        PublishUserTask(slot, desc.EntryOffset, AddressSpace.Block,
-            AddressSpace.Cr3, AddressSpace.PageTables, parentSlot, out pid);
+        if (!PublishUserTask(slot, desc.EntryOffset, AddressSpace.Block,
+            AddressSpace.Cr3, AddressSpace.PageTables, parentSlot, out pid))
+        {
+            // Region registration failed: free the address space, leave the
+            // slot uncommitted, release the lease, refuse spawn.
+            AddressSpace.Release(AddressSpace.Block, AddressSpace.PageTables);
+            _tasks.state[slot] = Layout.TaskFree;
+            _tasks.cr3[slot] = AddressSpace.Master;
+            _tasks.ublock[slot] = 0;
+            _tasks.ptphys[slot] = 0;
+            ProgramRegistry.ReleaseSpawnLease(lease);
+            return SpawnResult.OutOfMemory;
+        }
 
         // 7. Release the lease on every exit path.
         ProgramRegistry.ReleaseSpawnLease(lease);
@@ -234,8 +245,18 @@ internal static unsafe partial class Scheduler
             PropagateHandles(slot, ctx->StdinH, ctx->StdoutH);
         }
 
-        PublishUserTask(slot, entryOff, AddressSpace.Block,
-            AddressSpace.Cr3, AddressSpace.PageTables, parentSlot, out pid);
+        if (!PublishUserTask(slot, entryOff, AddressSpace.Block,
+            AddressSpace.Cr3, AddressSpace.PageTables, parentSlot, out pid))
+        {
+            // Region registration failed: free the address space, leave the
+            // slot uncommitted, refuse spawn.
+            AddressSpace.Release(AddressSpace.Block, AddressSpace.PageTables);
+            _tasks.state[slot] = Layout.TaskFree;
+            _tasks.cr3[slot] = AddressSpace.Master;
+            _tasks.ublock[slot] = 0;
+            _tasks.ptphys[slot] = 0;
+            return SpawnResult.OutOfMemory;
+        }
         return SpawnResult.Ok;
     }
 

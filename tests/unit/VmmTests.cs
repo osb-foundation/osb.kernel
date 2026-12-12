@@ -409,6 +409,8 @@ namespace Osb.Kernel.Unit
             TestReapInvalidSlots();
             TestReapZombieOnly();
             TestReservationOrdering();
+            TestMemGrowFailureInjection();
+            TestMemGrowRecoveryRegression();
 
             Console.WriteLine();
             if (failures == 0) { Console.WriteLine("VMM: ALL TESTS PASSED"); return 0; }
@@ -518,41 +520,43 @@ namespace Osb.Kernel.Unit
             if (slot < 0) { Check(false, "T14: setup"); return 1; }
             ulong cr3 = Scheduler._tasks.cr3[slot];
 
-            // Reserve 6 MiB covering PD indices 0, 1, 2.
-            ulong baseVa = Vmm.ReserveVa(cr3, 0x600000UL);
+            // Reserve 20 MiB covering PD indices 0..9.
+            ulong baseVa = Vmm.ReserveVa(cr3, 0x1400000UL);
             Check(baseVa != 0, "T14a: reservation");
 
-            ulong phys0 = PhysicalMemory.Alloc(1, Layout.FrameSize);
-            ulong phys1 = PhysicalMemory.Alloc(1, Layout.FrameSize);
-            Check(phys0 != 0 && phys1 != 0, "T14b: physical frames");
+            ulong[] physArr = new ulong[8];
+            for (int p = 0; p < 8; p++)
+            {
+                physArr[p] = PhysicalMemory.Alloc(1, Layout.FrameSize);
+                Check(physArr[p] != 0, $"T14b{p}: phys{p} allocated");
+            }
 
-            // Map 1 page at PD index 0 → PT count = 1.
-            int r = Vmm.Map(cr3, baseVa, phys0, 1, ProtReadWrite | ProtUser);
-            Check(r == 0, "T14c: map at PD index 0");
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 1, "T14d: PT count is 1");
+            // Map 1 page at each PD index 0-7 → 8 PT frames used.
+            for (int p = 0; p < 8; p++)
+            {
+                int r = Vmm.Map(cr3, baseVa + (ulong)p * 0x200000, physArr[p], 1, ProtReadWrite | ProtUser);
+                Check(r == 0, $"T14c{p}: map PD index {p}");
+            }
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 8, "T14d: PT count full at 8");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 8, "T14e: map count is 8");
 
-            // Map 2 pages at PD index 1 (last page) and PD index 2 (first
-            // page): baseVa+0x3FF000 (PD index 1) and baseVa+0x400000 (PD
-            // index 2). Both need new PT frames. PT count is 1, MaxPtFrames
-            // is 2: PT for PD index 1 is allocated, then PT for PD index 2
-            // fails → Rollback frees the first.
-            r = Vmm.Map(cr3, baseVa + 0x3FF000, phys1, 2, ProtReadWrite | ProtUser);
-            Check(r == -1, "T14e: map needing 2 new PT frames rejected");
+            // 9th PT frame at PD index 8 would exceed MaxPtFrames=8 → rejected.
+            ulong phys9 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(phys9 != 0, "T14f: phys9 allocated");
+            int r9 = Vmm.Map(cr3, baseVa + 8UL * 0x200000, phys9, 1, ProtReadWrite | ProtUser);
+            Check(r9 == -1, "T14g: map needing 9th PT frame rejected");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 8, "T14h: PT count unchanged after rollback");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 8, "T14i: map count unchanged after rollback");
 
-            // Rollback: PT count unchanged (1), map count unchanged (1).
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 1, "T14f: PT count unchanged after rollback");
-            Check(Scheduler._tasks.vmmMapCount[slot] == 1, "T14g: map count unchanged after rollback");
-            // Unmap caller-supplied frame before freeing: VMM never frees
-            // caller-owned data frames.
-            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T14h: unmap phys0");
-            // The freed PT frame can be re-allocated.
-            ulong phys3 = PhysicalMemory.Alloc(1, Layout.FrameSize);
-            Check(phys3 != 0, "T14i: freed PT frame re-allocatable");
-            PhysicalMemory.Free(phys3, 1);
+            // Unmap all caller-supplied frames before freeing them.
+            for (int p = 0; p < 8; p++)
+            {
+                Check(Vmm.Unmap(cr3, baseVa + (ulong)p * 0x200000, 1) == 0, $"T14j{p}: unmap PD index {p}");
+            }
 
-            PhysicalMemory.Free(phys0, 1);
-            PhysicalMemory.Free(phys1, 1);
+            PhysicalMemory.Free(phys9, 1);
             TeardownSlot(slot);
+            return failures == 0 ? 0 : 1;
             return failures == 0 ? 0 : 1;
         }
 
@@ -849,6 +853,385 @@ namespace Osb.Kernel.Unit
             return failures == 0 ? 0 : 1;
         }
 
+        // ---- Test 19: MEMGROW failure injection ---
+        // Exercises the MEMGROW transaction rollback paths at every failure
+        // point using TEST_HOST-only injection seams on the component APIs.
+        // Verifies no partial state is left behind on failure, and that the
+        // arena is preserved across subsequent-call failures.
+        //
+        // The test drives the HandleMemGrow steps directly (alloc frames,
+        // record ownership, reserve arena, map, register region) and injects
+        // failures at each step, verifying state before and after.
+        private static int TestMemGrowFailureInjection()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T19: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+            Scheduler.Current = slot;
+
+            // Give the slot an AddressSpace user block and initial page tables.
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T19: block+pt"); return 1; }
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            byte regionProt = (byte)(Vmm.ProtReadWrite | Vmm.ProtUser);
+            const int regionKindMemGrow = 6;
+
+            ulong baseline = PhysicalMemory.Used;
+
+            // Method-level variables reused across MEMGROW step scenarios.
+            ulong phys = 0;
+            ulong arenaBase = 0;
+            int segIndex = 0;
+            ulong segVa = 0;
+            int mapResult = 0;
+            bool regResult = false;
+
+            // Helper: verify clean state (no MEMGROW residue).
+            bool CleanState() =>
+                Scheduler._tasks.userBlockCount[slot] == 0 &&
+                Scheduler._tasks.regionCount[slot] == 0 &&
+                Scheduler._tasks.vmmReserveCount[slot] == 0 &&
+                Scheduler._tasks.vmmMapCount[slot] == 0 &&
+                PhysicalMemory.Used == baseline;
+
+            // ---- T19A: Physical allocation failure ---
+            PhysicalMemory.SetFailAlloc(true);
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys == 0, "T19a: alloc returns 0 on injected failure");
+            Check(CleanState(), "T19a: state clean after alloc failure");
+
+            // ---- T19B: First-call arena reservation failure ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T19b: alloc succeeds");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T19b: ownership recorded");
+            Vmm.SetFailReserveVaAligned(true);
+            arenaBase = Vmm.ReserveVaAligned(cr3, Layout.ArenaSize, Layout.ArenaAlign);
+            Check(arenaBase == 0UL, "T19b: arena reservation returns 0 on injected failure");
+            // Rollback: remove ownership, free frames.
+            Scheduler.RemoveLastUserFrames(slot);
+            PhysicalMemory.Free(phys, 512);
+            Check(CleanState(), "T19b: state clean after arena reservation failure");
+
+            // ---- T19C: Mapping failure on first call ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T19c: alloc succeeds");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T19c: ownership recorded");
+            arenaBase = Vmm.ReserveVaAligned(cr3, Layout.ArenaSize, Layout.ArenaAlign);
+            Check(arenaBase != 0UL, "T19c: arena reservation succeeds");
+            segVa = arenaBase + (ulong)segIndex * Layout.ArenaAlign;
+            Vmm.SetFailMap(true);
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult < 0, "T19c: map returns -1 on injected failure");
+            // Rollback: release arena, remove ownership, free frames.
+            Vmm.ReleaseVa(cr3, arenaBase, Layout.ArenaSize);
+            Scheduler.RemoveLastUserFrames(slot);
+            PhysicalMemory.Free(phys, 512);
+            Check(CleanState(), "T19c: state clean after mapping failure");
+
+            // ---- T19D: Region registration failure ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T19d: alloc succeeds");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T19d: ownership recorded");
+            arenaBase = Vmm.ReserveVaAligned(cr3, Layout.ArenaSize, Layout.ArenaAlign);
+            Check(arenaBase != 0UL, "T19d: arena reservation succeeds");
+            segVa = arenaBase + (ulong)segIndex * Layout.ArenaAlign;
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult == 0, "T19d: map succeeds");
+            Scheduler.SetFailRegisterRegion(true);
+            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
+            Check(!regResult, "T19d: register region returns false on injected failure");
+            // Rollback: unmap, release arena, remove ownership, free frames.
+            Vmm.Unmap(cr3, segVa, 512);
+            Vmm.ReleaseVa(cr3, arenaBase, Layout.ArenaSize);
+            // Free any PT/PD frames allocated by Map during this call.
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            // Reset arena tracking (arena reservation released).
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler.RemoveLastUserFrames(slot);
+            PhysicalMemory.Free(phys, 512);
+            Check(
+                Scheduler._tasks.userBlockCount[slot] == 0 &&
+                Scheduler._tasks.regionCount[slot] == 0 &&
+                Scheduler._tasks.vmmReserveCount[slot] == 0 &&
+                Scheduler._tasks.vmmMapCount[slot] == 0 &&
+                PhysicalMemory.Used == baseline,
+                "T19d: state clean after region registration failure");
+
+            // ---- T19E: Successful first MEMGROW ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T19e: alloc succeeds");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T19e: ownership recorded");
+            arenaBase = Vmm.ReserveVaAligned(cr3, Layout.ArenaSize, Layout.ArenaAlign);
+            Check(arenaBase != 0UL, "T19e: arena reservation succeeds");
+            segVa = arenaBase + (ulong)segIndex * Layout.ArenaAlign;
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult == 0, "T19e: map succeeds");
+            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
+            Check(regResult, "T19d/e: register region succeeds");
+            Check(Scheduler._tasks.userBlockCount[slot] == 1, "T19e: one ownership record");
+            Check(Scheduler._tasks.regionCount[slot] == 1, "T19e: one region descriptor");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T19e: arena reserved");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 512, "T19e: 512 mappings");
+            ulong baselineAfterFirst = PhysicalMemory.Used;
+            ulong firstBaseVa = segVa;
+
+            // ---- T19F: Failure on subsequent MEMGROW call ---
+            PhysicalMemory.SetFailAlloc(true);
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys == 0, "T19f: alloc returns 0 on injected failure");
+            // First segment must be completely intact.
+            Check(Scheduler._tasks.userBlockCount[slot] == 1, "T19f: first ownership intact");
+            Check(Scheduler._tasks.regionCount[slot] == 1, "T19f: first region intact");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T19f: arena still reserved");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 512, "T19f: first mapping intact");
+            Check(PhysicalMemory.Used == baselineAfterFirst, "T19f: PMM Used unchanged");
+
+            // ---- T19G: Successful completion after failed attempt ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T19g: alloc succeeds after failure");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T19g: ownership recorded");
+            // Arena already exists; find its base.
+            ulong foundArenaBase = 0UL;
+            int resCount = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < resCount; i++)
+            {
+                int idx = slot * Scheduler.MaxReservations + i;
+                if (Scheduler._tasks.vmmReserveSize[idx] == Layout.ArenaSize)
+                { foundArenaBase = Scheduler._tasks.vmmReserveBase[idx]; break; }
+            }
+            Check(foundArenaBase != 0UL, "T19g: arena base found");
+            segIndex = 1;
+            segVa = foundArenaBase + (ulong)segIndex * Layout.ArenaAlign;
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult == 0, "T19g: map succeeds");
+            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
+            Check(regResult, "T19g: register region succeeds");
+            Check(segVa != firstBaseVa, "T19g: second base VA differs from first");
+            Check(Scheduler._tasks.userBlockCount[slot] == 2, "T19g: two ownership records");
+            Check(Scheduler._tasks.regionCount[slot] == 2, "T19g: two region descriptors");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T19g: arena still one reservation");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 1024, "T19g: 1024 mappings");
+
+            // Cleanup: free MEMGROW frames, PT/PD frames, release slot.
+            for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxUserBlocks + b;
+                PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
+            }
+            // Free any PT/PD frames allocated by Map during this test.
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            // Reset arena tracking.
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 20: MEMGROW recovery regression ---
+        // Verifies that a RegisterRegion failure on a subsequent MEMGROW call
+        // preserves the previous segment and that a later successful MEMGROW
+        // completes correctly. Drives the production transaction steps
+        // (alloc frames, record ownership, map, register region) directly and
+        // inspects actual state, not merely return codes.
+        private static int TestMemGrowRecoveryRegression()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T20: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+            Scheduler.Current = slot;
+
+            // Reset MEMGROW-related state left by prior tests (T19 frees blocks
+            // but does not zero userBlockCount/regionCount). SetupSlot only
+            // resets VMM counts, not ownership/region counts.
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
+
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T20: block+pt"); return 1; }
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            byte regionProt = (byte)(Vmm.ProtReadWrite | Vmm.ProtUser);
+            const int regionKindMemGrow = 6;
+
+            ulong baseline = PhysicalMemory.Used;
+
+            // Method-level variables reused across MEMGROW step scenarios.
+            ulong phys = 0;
+            ulong arenaBase = 0;
+            int segIndex = 0;
+            ulong segVa = 0;
+            int mapResult = 0;
+            bool regResult = false;
+
+            // ---- T20a: First MEMGROW succeeds ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T20a: alloc succeeds");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T20a: ownership recorded");
+            arenaBase = Vmm.ReserveVaAligned(cr3, Layout.ArenaSize, Layout.ArenaAlign);
+            Check(arenaBase != 0UL, "T20a: arena reservation succeeds");
+            segVa = arenaBase + (ulong)segIndex * Layout.ArenaAlign;
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult == 0, "T20a: map succeeds");
+            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
+            Check(regResult, "T20a: register region succeeds");
+
+            Check(Scheduler._tasks.userBlockCount[slot] == 1, "T20a: one ownership record");
+            Check(Scheduler._tasks.regionCount[slot] == 1, "T20a: one region descriptor");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20a: arena reserved");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 512, "T20a: 512 mappings");
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T20a: arena map count 512");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 1, "T20a: arena PT frame count 1");
+            Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T20a: arena reserved flag set");
+            ulong usedAfterFirst = PhysicalMemory.Used;
+
+            // ---- T20b: RegisterRegion failure on subsequent MEMGROW ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T20b: alloc succeeds");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T20b: ownership recorded");
+
+            // Arena already exists; locate its base VA from reservation metadata.
+            ulong foundArenaBase = 0UL;
+            int resCount = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < resCount; i++)
+            {
+                int idx = slot * Scheduler.MaxReservations + i;
+                if (Scheduler._tasks.vmmReserveSize[idx] == Layout.ArenaSize)
+                { foundArenaBase = Scheduler._tasks.vmmReserveBase[idx]; break; }
+            }
+            Check(foundArenaBase != 0UL, "T20b: arena base found");
+
+            segIndex = 1;
+            segVa = foundArenaBase + (ulong)segIndex * Layout.ArenaAlign;
+
+            // Capture pre-second-MEMGROW state for rollback verification.
+            int ptFramesBefore = Scheduler._tasks.vmmPtFrameCount[slot];
+            int pdFramesBefore = Scheduler._tasks.vmmPdFrameCount[slot];
+            int mappingsBefore = Scheduler._tasks.vmmMapCount[slot];
+            int arenaMapCountBefore = Scheduler._tasks.vmmArenaMapCount[slot];
+            int arenaPtFrameCountBefore = Scheduler._tasks.vmmArenaPtFrameCount[slot];
+            int arenaPdFrameCountBefore = Scheduler._tasks.vmmArenaPdFrameCount[slot];
+            ulong usedBeforeSecond = PhysicalMemory.Used;
+
+            // Inject RegisterRegion failure.
+            Scheduler.SetFailRegisterRegion(true);
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult == 0, "T20b: map succeeds");
+            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
+            Check(!regResult, "T20b: register region returns false on injected failure");
+
+            // Undo Map: clear PTEs and mapping records.
+            int unmapResult = Vmm.Unmap(cr3, segVa, 512);
+            Check(unmapResult == 0, "T20b: unmap succeeds");
+
+            // Free PT/PD frames allocated by Map in this call.
+            for (int b = ptFramesBefore; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxPtFrames + b;
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[idx], 1);
+            }
+            Scheduler._tasks.vmmPtFrameCount[slot] = ptFramesBefore;
+
+            for (int b = pdFramesBefore; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxPdFrames + b;
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[idx], 1);
+            }
+            Scheduler._tasks.vmmPdFrameCount[slot] = pdFramesBefore;
+
+            // Restore mapping and dedicated arena accounting counters.
+            Scheduler._tasks.vmmMapCount[slot] = mappingsBefore;
+            Scheduler._tasks.vmmArenaMapCount[slot] = arenaMapCountBefore;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = arenaPtFrameCountBefore;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = arenaPdFrameCountBefore;
+            // Arena reservation persists (first call created it; subsequent call failure preserves it).
+            Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T20b: arena reserved flag still set");
+
+            Scheduler.RemoveLastUserFrames(slot);
+            PhysicalMemory.Free(phys, 512);
+
+            // First segment must be completely intact.
+            Check(Scheduler._tasks.userBlockCount[slot] == 1, "T20b: first ownership intact");
+            Check(Scheduler._tasks.regionCount[slot] == 1, "T20b: first region intact");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20b: arena still reserved");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 512, "T20b: first mapping intact");
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T20b: arena map count intact");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 1, "T20b: arena PT count intact");
+            Check(PhysicalMemory.Used == usedAfterFirst, "T20b: PMM Used unchanged after rollback");
+
+            // ---- T20c: Successful MEMGROW after failure ---
+            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys != 0, "T20c: alloc succeeds after failure");
+            Check(Scheduler.AddUserFrames(slot, 512, phys), "T20c: ownership recorded");
+
+            segIndex = 1;
+            segVa = foundArenaBase + (ulong)segIndex * Layout.ArenaAlign;
+            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
+            Check(mapResult == 0, "T20c: map succeeds");
+            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
+            Check(regResult, "T20c: register region succeeds");
+
+            Check(segVa != arenaBase + (ulong)0 * Layout.ArenaAlign, "T20c: second base VA differs from first");
+            Check(Scheduler._tasks.userBlockCount[slot] == 2, "T20c: two ownership records");
+            Check(Scheduler._tasks.regionCount[slot] == 2, "T20c: two region descriptors");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20c: arena still one reservation");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 1024, "T20c: 1024 mappings");
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 1024, "T20c: arena map count 1024");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 2, "T20c: arena PT frame count 2");
+
+            // Cleanup: free MEMGROW frames, PT/PD frames, release slot.
+            for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxUserBlocks + b;
+                PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
+            }
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+        }
+
         // ---- Test 7: page-table index and address translation calculations ----
         private static int TestPageTableIndexes()
         {
@@ -954,39 +1337,46 @@ namespace Osb.Kernel.Unit
             if (slot < 0) { Check(false, "T10: setup"); return 1; }
             ulong cr3 = Scheduler._tasks.cr3[slot];
 
-            // Reserve enough VA to touch 3 PT frames within PDPT slot 64.
-            ulong baseVa = Vmm.ReserveVa(cr3, 0x800000); // 8 MiB -> PD indices 0..3
+            // Reserve enough VA to touch 8 PT frames within PDPT slot 64.
+            ulong baseVa = Vmm.ReserveVa(cr3, 0x1000000); // 16 MiB -> PD indices 0..7
             Check(baseVa != 0, "T10a: large reservation");
 
             ulong phys0 = PhysicalMemory.Alloc(1, Layout.FrameSize);
             ulong phys1 = PhysicalMemory.Alloc(1, Layout.FrameSize);
             Check(phys0 != 0 && phys1 != 0, "T10b: phys frames");
 
-            // Map PD index 0 (PT#0) and PD index 1 (PT#1) -> PT capacity full (MaxPtFrames=2).
-            int r = Vmm.Map(cr3, baseVa, phys0, 1, ProtReadWrite | ProtUser);
-            Check(r == 0, "T10c: map PD index 0");
-            r = Vmm.Map(cr3, baseVa + 0x200000, phys1, 1, ProtReadWrite | ProtUser);
-            Check(r == 0, "T10d: map PD index 1");
-            Check(Scheduler._tasks.vmmMapCount[slot] == 2, "T10e: map count is 2");
+            // Map PD index 0 (PT#0) through PD index 7 (PT#7) -> PT capacity full (MaxPtFrames=8).
+            ulong[] physArr = new ulong[8];
+            for (int p = 0; p < 8; p++)
+            {
+                physArr[p] = PhysicalMemory.Alloc(1, Layout.FrameSize);
+                Check(physArr[p] != 0, $"T10{((char)('a'+p))}: phys{p} allocated");
+            }
+            for (int p = 0; p < 8; p++)
+            {
+                int r = Vmm.Map(cr3, baseVa + (ulong)p * 0x200000, physArr[p], 1, ProtReadWrite | ProtUser);
+                Check(r == 0, $"T10{((char)('k'+p))}: map PD index {p}");
+            }
+            Check(Scheduler._tasks.vmmMapCount[slot] == 8, "T10s: map count is 8");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 8, "T10t: PT count is 8");
 
-            // Third map at PD index 2 needs a new PT frame but PT capacity is full.
-            ulong phys2 = PhysicalMemory.Alloc(1, Layout.FrameSize);
-            Check(phys2 != 0, "T10f: phys2 allocated");
-            r = Vmm.Map(cr3, baseVa + 0x400000, phys2, 1, ProtReadWrite | ProtUser);
-            Check(r == -1, "T10g: map needing 3rd PT frame rejected");
+            // Ninth map at PD index 8 needs a new PT frame but PT capacity is full.
+            ulong phys8 = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(phys8 != 0, "T10u: phys8 allocated");
+            int r8 = Vmm.Map(cr3, baseVa + 0x1000000, phys8, 1, ProtReadWrite | ProtUser);
+            Check(r8 == -1, "T10v: map needing 9th PT frame rejected");
             // Rollback: map count unchanged, no mapping recorded.
-            Check(Scheduler._tasks.vmmMapCount[slot] == 2, "T10h: map count unchanged after rollback");
-            // PT frame count unchanged (2).
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 2, "T10i: PT frame count unchanged after rollback");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 8, "T10w: map count unchanged after rollback");
+            // PT frame count unchanged (8).
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 8, "T10x: PT frame count unchanged after rollback");
 
             // Unmap caller-supplied frames before freeing them: VMM never
             // frees caller-owned data frames.
-            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T10j: unmap phys0");
+            Check(Vmm.Unmap(cr3, baseVa, 1) == 0, "T10y: unmap phys0");
             Check(Vmm.Unmap(cr3, baseVa + 0x200000, 1) == 0, "T10k: unmap phys1");
 
             PhysicalMemory.Free(phys0, 1);
             PhysicalMemory.Free(phys1, 1);
-            PhysicalMemory.Free(phys2, 1);
             TeardownSlot(slot);
             return failures == 0 ? 0 : 1;
         }

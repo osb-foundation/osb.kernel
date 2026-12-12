@@ -42,10 +42,10 @@ namespace Osb.Kernel.Memory
         private const int PtIndexMask = 0x1FF;
 
         // VMM capacity limits (match Scheduler.TaskTable fixed arrays).
-        private const int MaxMappings = Scheduler.MaxMappings;   // 128
+        private const int MaxMappings = Scheduler.MaxMappings;   // 4096
         private const int MaxReservations = Scheduler.MaxReservations; // 32
         private const int MaxPdFrames = Scheduler.MaxPdFrames;   // 2
-        private const int MaxPtFrames = Scheduler.MaxPtFrames;   // 2
+        private const int MaxPtFrames = Scheduler.MaxPtFrames;   // 8
 
         // ---- Slot lookup by CR3 ----
         //
@@ -222,6 +222,80 @@ namespace Osb.Kernel.Memory
             return baseVa;
         }
 
+        public static ulong ReserveVaAligned(ulong cr3, ulong size, ulong align)
+        {
+#if TEST_HOST
+            if (_failReserveVaAligned) { _failReserveVaAligned = false; return 0UL; }
+#endif
+            if (size == 0) return 0UL;
+            if (size % Layout.FrameSize != 0) return 0UL;
+            if (align == 0 || align % Layout.FrameSize != 0) return 0UL;
+            if (size > Layout.DynamicUserLimit - Layout.DynamicUserBase) return 0UL;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return 0UL;
+            if (Scheduler._tasks.vmmReserveCount[slot] >= MaxReservations) return 0UL;
+
+            ulong lo = Layout.DynamicUserBase;
+            ulong hi = Layout.DynamicUserLimit;
+            ulong guard = Layout.DynamicUserMinGuard;
+
+            // Case E: no reservations → allocate at lo, aligned up.
+            if (Scheduler._tasks.vmmReserveCount[slot] == 0)
+            {
+                ulong baseVa = AlignUp(lo, align);
+                ulong end = baseVa + size;
+                if (end > hi) return 0UL;
+                if ((baseVa >> 30) != ((end - 1) >> 30)) return 0UL; // PDPT boundary
+                return AllocateReservation(slot, 0, baseVa, size);
+            }
+
+            // Case B: before first reservation.
+            ulong firstBase = ReserveBase(slot, 0);
+            if (firstBase > lo && firstBase - lo >= size + guard)
+            {
+                ulong baseVa = AlignUp(lo, align);
+                ulong end = baseVa + size;
+                if (end + guard <= firstBase)
+                {
+                    if ((baseVa >> 30) != ((end - 1) >> 30)) return 0UL;
+                    return AllocateReservation(slot, 0, baseVa, size);
+                }
+            }
+
+            // Case C: between reservations.
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < count - 1; i++)
+            {
+                ulong curEnd = ReserveBase(slot, i) + ReserveSize(slot, i);
+                ulong nextBase = ReserveBase(slot, i + 1);
+                ulong candStart = AlignUp(curEnd + guard, align);
+                if (candStart > nextBase) continue;
+                ulong candEnd = candStart + size;
+                if (candEnd > nextBase - guard) continue;
+                if ((candStart >> 30) != ((candEnd - 1) >> 30)) continue; // PDPT boundary
+                return AllocateReservation(slot, i + 1, candStart, size);
+            }
+
+            // Case D: after last reservation.
+            ulong lastEnd = ReserveBase(slot, count - 1) + ReserveSize(slot, count - 1);
+            if (lastEnd == hi) return 0UL;
+            ulong candStartD = AlignUp(lastEnd + guard, align);
+            ulong candEndD = candStartD + size;
+            if (candEndD <= hi)
+            {
+                if ((candStartD >> 30) != ((candEndD - 1) >> 30)) return 0UL;
+                return AllocateReservation(slot, count, candStartD, size);
+            }
+
+            return 0UL;
+        }
+
+        private static ulong AlignUp(ulong value, ulong align)
+        {
+            return (value + align - 1) & ~(align - 1);
+        }
+
         public static int ReleaseVa(ulong cr3, ulong va, ulong size)
         {
             if (size == 0) return -1;
@@ -264,9 +338,7 @@ namespace Osb.Kernel.Memory
             return 0;
         }
 
-        // ---- Mapping management ----
-
-        public static int Map(ulong cr3, ulong va, ulong phys, int frames, byte prot)
+        public static int Map(ulong cr3, ulong va, ulong phys, int frames, byte prot, bool isArena = false)
         {
             if (frames <= 0) return -1;
             if (va % Layout.FrameSize != 0) return -1;
@@ -275,6 +347,40 @@ namespace Osb.Kernel.Memory
 
             int slot = FindSlotByCr3(cr3);
             if (slot < 0) return -1;
+
+#if TEST_HOST
+            if (_failMap) { _failMap = false; return -1; }
+#endif
+
+            // MM.3 dedicated arena capacity enforcement.
+            // When the arena pool is reserved for this slot, unrelated dynamic
+            // mappings may only consume the unreserved remainder; arena mappings
+            // consume from the dedicated pool. Before the arena exists, all
+            // capacity is unreserved and behaves as MM.2.
+            if (isArena)
+            {
+                // Arena mappings consume the dedicated pool: 4096 mappings,
+                // up to 8 PT frames, up to 2 PD frames across the whole arena.
+                if (Scheduler._tasks.vmmArenaMapCount[slot] + frames > Scheduler.ArenaReservedMappings) return -1;
+            }
+            else
+            {
+                // Unrelated dynamic mappings: capacity left after reserving the
+                // dedicated arena pool (if present).
+                int dedicatedMaps = Scheduler._tasks.vmmArenaReserved[slot] != 0 ? Scheduler.ArenaReservedMappings : 0;
+                int dedicatedPt = Scheduler._tasks.vmmArenaReserved[slot] != 0 ? Scheduler.ArenaReservedPtFrames : 0;
+                int dedicatedPd = Scheduler._tasks.vmmArenaReserved[slot] != 0 ? Scheduler.ArenaReservedPdFrames : 0;
+
+                int unrelatedMaps = Scheduler._tasks.vmmMapCount[slot] - Scheduler._tasks.vmmArenaMapCount[slot];
+                if (unrelatedMaps + frames > MaxMappings - dedicatedMaps) return -1;
+
+                int unrelatedPt = Scheduler._tasks.vmmPtFrameCount[slot] - Scheduler._tasks.vmmArenaPtFrameCount[slot];
+                // Conservative: an unrelated Map may need at least 1 PT frame.
+                if (unrelatedPt + 1 > MaxPtFrames - dedicatedPt) return -1;
+
+                int unrelatedPd = Scheduler._tasks.vmmPdFrameCount[slot] - Scheduler._tasks.vmmArenaPdFrameCount[slot];
+                if (unrelatedPd + 1 > MaxPdFrames - dedicatedPd) return -1;
+            }
 
             // Overflow-safe virtual range arithmetic.
             ulong vaEnd = va + (ulong)frames * Layout.FrameSize;
@@ -465,6 +571,15 @@ namespace Osb.Kernel.Memory
                 int mi = Scheduler._tasks.vmmMapCount[slot];
                 SetMap(slot, mi, pageVa, pagePhys, prot);
                 Scheduler._tasks.vmmMapCount[slot]++;
+            }
+
+            // MM.3: record arena consumption of the dedicated pool.
+            if (isArena)
+            {
+                Scheduler._tasks.vmmArenaMapCount[slot] += frames;
+                Scheduler._tasks.vmmArenaPtFrameCount[slot] += Scheduler._tasks.vmmPtFrameCount[slot] - ptFramesBefore;
+                Scheduler._tasks.vmmArenaPdFrameCount[slot] += Scheduler._tasks.vmmPdFrameCount[slot] - pdFramesBefore;
+                Scheduler._tasks.vmmArenaReserved[slot] = 1;
             }
 
             return 0;
@@ -755,5 +870,35 @@ namespace Osb.Kernel.Memory
             }
             return 0;
         }
+
+
+    // Clear all dynamic PTEs and mapping metadata for a slot, without the
+    // per-call validation or compaction overhead of Unmap. Used during process
+    // teardown commit phase where preflight already validated all state.
+    // Caller must hold the PMM SpinLock and must not call on an active CR3.
+    public static void ClearAllMappings(ulong cr3)
+    {
+        int slot = FindSlotByCr3(cr3);
+        if (slot < 0) return;
+
+        bool cr3Active = IsCr3Active(cr3);
+        int count = Scheduler._tasks.vmmMapCount[slot];
+        for (int i = count - 1; i >= 0; i--)
+        {
+            ulong pageVa = MapVa(slot, i);
+            ClearPte(slot, pageVa);
+            if (cr3Active) NativeMethods.osb_invlpg(pageVa);
+        }
+        Scheduler._tasks.vmmMapCount[slot] = 0;
+    }
+    #if TEST_HOST
+    // TEST_HOST failure-injection seams for MEMGROW transaction testing.
+    // Each flag is checked once and auto-cleared, so tests can force a
+    // specific operation to fail without affecting subsequent operations.
+    private static bool _failReserveVaAligned;
+    private static bool _failMap;
+    internal static void SetFailReserveVaAligned(bool v) { _failReserveVaAligned = v; }
+    internal static void SetFailMap(bool v) { _failMap = v; }
+    #endif
     }
 }

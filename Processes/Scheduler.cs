@@ -57,9 +57,16 @@ internal static unsafe partial class Scheduler
     // VMM metadata capacities (MM.2 final contract).
     // Per-address-space bounded arrays stored in per-slot fixed arrays.
     public const int MaxReservations = 32;   // VA reservations per address space
-    public const int MaxMappings = 128;      // page mappings per address space
+    public const int MaxMappings = 4096;     // page mappings per address space (exclusive arena owner)
     public const int MaxPdFrames = 2;        // dynamic PD frames per address space
-    public const int MaxPtFrames = 2;        // dynamic PT frames per address space
+    public const int MaxPtFrames = 8;        // dynamic PT frames per address space
+    public const int MaxRegions = 16;        // per-slot memory region descriptors
+    // MM.3 dedicated arena capacity (enforced per-slot, reserved when the arena is created):
+    // 8 segments x 512 pages = 4096 mapping records; 1 PT frame per 2 MiB segment = 8 PT frames;
+    // 8 PD entries fit in 1 PD frame, 2 reserved for headroom.
+    public const int ArenaReservedMappings = 4096; // mapping records reserved for the MEMGROW arena
+    public const int ArenaReservedPtFrames = 8;    // PT frames reserved for the MEMGROW arena
+    public const int ArenaReservedPdFrames = 2;    // PD frames reserved for the MEMGROW arena
 
     internal unsafe struct TaskTable
     {
@@ -122,6 +129,21 @@ internal static unsafe partial class Scheduler
         // owns the PD[pdIndex] entry linking into it. Needed to unlink page
         // tables transactionally and to validate ownership on release.
         public fixed ulong vmmPtParentPd[Count * MaxPtFrames];
+        // Memory regions (MM.3): per-slot bounded region descriptors.
+        // Each slot owns its own region metadata; descriptors are non-owning
+        // references to frames owned by ublock or userBlocks[].
+        public fixed ulong regionBaseVa[Count * MaxRegions];
+        public fixed ulong regionLimitVa[Count * MaxRegions];
+        public fixed ulong regionBasePhys[Count * MaxRegions];
+        public fixed int   regionFrameCount[Count * MaxRegions];
+        public fixed byte  regionProt[Count * MaxRegions];
+        public fixed int   regionKind[Count * MaxRegions];   // enum: code/data, stack, heap, tls, reserved
+        public fixed int   regionCount[Count];
+        // MM.3 dedicated arena tracking (per-slot, consumed by MEMGROW segments):
+        public fixed int   vmmArenaMapCount[Count];    // mapping records consumed by arena segments
+        public fixed int   vmmArenaPtFrameCount[Count]; // PT frames consumed by arena segments
+        public fixed int   vmmArenaPdFrameCount[Count]; // PD frames consumed by arena segments
+        public fixed int   vmmArenaReserved[Count];     // 1 = dedicated arena pool reserved for this slot
     }
 
     private unsafe struct StackPool { public fixed byte bytes[Count * Layout.StackSize]; }
@@ -135,7 +157,6 @@ internal static unsafe partial class Scheduler
     // TEST_HOST stubs for test-only access.
 #if TEST_HOST
     public static ulong CurrentPid { get; set; } = 1;
-    public static void ReleaseUserFrames(int slot) { }
     public static bool TryFindPid(ulong pid, out int slot)
     {
         slot = -1;
@@ -187,6 +208,11 @@ internal static unsafe partial class Scheduler
             _tasks.vmmMapCount[i] = 0;
             _tasks.vmmPdFrameCount[i] = 0;
             _tasks.vmmPtFrameCount[i] = 0;
+            _tasks.regionCount[i] = 0;
+            _tasks.vmmArenaMapCount[i] = 0;
+            _tasks.vmmArenaPtFrameCount[i] = 0;
+            _tasks.vmmArenaPdFrameCount[i] = 0;
+            _tasks.vmmArenaReserved[i] = 0;
         }
         // Slot 0 is the shell/console, running on the boot stack in the kernel
         // address space. Its saved SP is captured by the first osb_switch out.
@@ -367,15 +393,19 @@ t.NameLen = n;
         // Ipc.OnProcessExit takes no lock and never calls PMM Alloc/Free, so
         // calling it while holding the PMM lock cannot recurse or deadlock.
         Ipc.OnProcessExit(_tasks.pid[slot]);
+        // Clear all dynamic PTEs and mapping metadata (MM.3 teardown).
+        Vmm.ClearAllMappings(_tasks.cr3[slot]);
         // Release the AddressSpace block and initial page-table frames (locked helper).
         if (_tasks.ublock[slot] != 0) PhysicalMemory.FreeLocked(_tasks.ublock[slot], Layout.BlockFrames);
         if (_tasks.ptphys[slot] != 0) PhysicalMemory.FreeLocked(_tasks.ptphys[slot], 3);
         // Release dynamic MM.2 PD/PT frames tracked for this slot (locked helper).
         VmmReleaseAddressSpaceFramesLocked(slot);
-        // Reclaim MEMGROW blocks by their recorded physical bases (locked helper).
-        ReleaseUserFramesLocked(slot);
+        // Clear MM.3 region metadata (non-owning; no frame frees).
+        Scheduler.ClearRegions(slot);
         // Clear per-slot VMM metadata (mappings, reservations, PD/PT tracking).
         VmmClearSlotMetadata(slot);
+        // Reclaim MEMGROW blocks by their recorded physical bases (locked helper).
+        ReleaseUserFramesLocked(slot);
         // Only now mark the slot free and reset task fields.
         _tasks.ublock[slot] = 0;
         _tasks.ptphys[slot] = 0;
@@ -586,6 +616,11 @@ t.NameLen = n;
         _tasks.vmmMapCount[slot] = 0;
         _tasks.vmmPdFrameCount[slot] = 0;
         _tasks.vmmPtFrameCount[slot] = 0;
+        // MM.3: clear dedicated arena tracking so the slot can be reused.
+        _tasks.vmmArenaMapCount[slot] = 0;
+        _tasks.vmmArenaPtFrameCount[slot] = 0;
+        _tasks.vmmArenaPdFrameCount[slot] = 0;
+        _tasks.vmmArenaReserved[slot] = 0;
     }
 
     // Reclaim every MEMGROW block owned by a slot via PMM.

@@ -38,6 +38,7 @@
     <Compile Include="../../Memory/Vmm.cs" Link="Memory/Vmm.cs" />
     <Compile Include="../../Sync/SpinLock.cs" Link="Sync/SpinLock.cs" />
     <Compile Include="../../Processes/Scheduler.cs" Link="Processes/Scheduler.cs" />
+    <Compile Include="../../Processes/Scheduler.Memory.cs" Link="Processes/Scheduler.Memory.cs" />
     <Compile Include="../../Processes/AddressSpace.cs" Link="Processes/AddressSpace.cs" />
     <Compile Include="../../Cpu/Gdt.cs" Link="Cpu/Gdt.cs" />
     <Compile Include="Program.cs" />

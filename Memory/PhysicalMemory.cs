@@ -256,6 +256,9 @@ internal static unsafe class PhysicalMemory
     public static ulong Alloc(int n, ulong align)
     {
         if (n <= 0) return 0;
+#if TEST_HOST
+        if (_failAlloc) { _failAlloc = false; return 0; }
+#endif
         SpinLock.Acquire(out ulong cookie);
         ulong addr = AllocLocked(n, align);
         SpinLock.Release(cookie);
@@ -354,4 +357,10 @@ internal static unsafe class PhysicalMemory
         }
         return false;
     }
+#if TEST_HOST
+    // TEST_HOST failure-injection seam for MEMGROW allocation-failure testing.
+    // Checked once and auto-cleared in Alloc; forces TryAllocFrames to fail.
+    private static bool _failAlloc;
+    internal static void SetFailAlloc(bool v) { _failAlloc = v; }
+#endif
 }

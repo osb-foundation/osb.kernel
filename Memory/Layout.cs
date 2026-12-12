@@ -102,6 +102,11 @@ internal static class Layout
     public const ulong DynamicUserMinGuard = 0x1000UL; // 4 KiB
     // Dynamic-region mapping granularity (VM-005): 4 KiB, one frame.
     public const int DynamicUserPageGranularity = FrameSize; // 4 KiB
+    // MM.3 arena parameters: one 16 MiB arena per process, aligned to 2 MiB,
+    // contained within one 1 GiB PDPT region of the dynamic VA range.
+    public const ulong ArenaSize = 0x01000000UL;    // 16 MiB = 4096 frames × 4 KiB
+    public const ulong ArenaAlign = 0x00200000UL;   // 2 MiB = BlockAlign
+    public const ulong ArenaGuard = 0x00001000UL;   // 4 KiB = DynamicUserMinGuard
 
     // Physical memory (frame allocator)
     public const ulong PhysFloorDefault = 0x200000;   // just above the kernel image

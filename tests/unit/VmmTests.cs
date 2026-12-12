@@ -412,6 +412,8 @@ namespace Osb.Kernel.Unit
             TestReservationOrdering();
             TestMemGrowFailureInjection();
             TestMemGrowRecoveryRegression();
+            TestMemGrowArenaCapacityGuarantee();
+            TestMemGrowIsArenaValidation();
 
             Console.WriteLine();
             if (failures == 0) { Console.WriteLine("VMM: ALL TESTS PASSED"); return 0; }
@@ -1055,11 +1057,13 @@ namespace Osb.Kernel.Unit
 
         // ---- Test 20: MEMGROW recovery regression (production path) ---
         // Drives the production HandleMemGrow transaction through the TEST_HOST
-        // TestMemGrow seam. Verifies:
-        //   - First successful MEMGROW (arena creation + segment mapping)
-        //   - RegisterRegion failure on subsequent MEMGROW (complete rollback)
-        //   - Preservation of the first successful segment
-        //   - Successful MEMGROW after the failure
+        // TestMemGrow seam. Starting state reflects a published user process
+        // with all five initial MM.3 regions. Verifies:
+        //   - First successful MEMGROW (arena creation + segment mapping): regionCount 5->6
+        //   - RegisterRegion failure on subsequent MEMGROW (complete rollback): regionCount stays 6
+        //   - Preservation of all five initial descriptors + first segment
+        //   - Successful MEMGROW after the failure: regionCount 6->7
+        //   - Exact 64-bit VA returns, contiguity at ArenaAlign, no truncation
         private static int TestMemGrowRecoveryRegression()
         {
             int slot = SetupSlot();
@@ -1068,13 +1072,15 @@ namespace Osb.Kernel.Unit
             Scheduler.Current = slot;
 
             // Reset MEMGROW-related state left by prior tests (T19 frees blocks
-            // but does not zero userBlockCount/regionCount/arena counters).
+            // but does not zero userBlockCount/regionCount/userFrames/arena counters).
             Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
             Scheduler._tasks.regionCount[slot] = 0;
             Scheduler._tasks.vmmArenaReserved[slot] = 0;
             Scheduler._tasks.vmmArenaMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
             Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
 
             // Give the slot an AddressSpace user block and initial page tables.
             ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
@@ -1083,16 +1089,24 @@ namespace Osb.Kernel.Unit
             Scheduler._tasks.ublock[slot] = block;
             Scheduler._tasks.ptphys[slot] = pt;
 
+            // Register the five initial process regions (published process state).
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T20: initial regions registered");
+            Check(Scheduler._tasks.regionCount[slot] == 5, "T20: five initial region descriptors");
+
             // ---- T20a: First MEMGROW succeeds via production transaction ---
-            int rax = Syscalls.TestMemGrow(512);
-            Check(rax == 1, "T20a: first MEMGROW succeeds");
+            long rax = Syscalls.TestMemGrow(512);
+            Check(rax > 0, "T20a: first MEMGROW returns positive base VA");
+            Check(rax == (long)Layout.DynamicUserBase, "T20a: first segment at arena base VA (DynamicUserBase)");
             Check(Scheduler._tasks.userBlockCount[slot] == 1, "T20a: one ownership record");
-            Check(Scheduler._tasks.regionCount[slot] == 1, "T20a: one region descriptor");
+            Check(Scheduler._tasks.regionCount[slot] == 6, "T20a: five initial + one MEMGROW region");
             Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20a: arena reserved");
             Check(Scheduler._tasks.vmmMapCount[slot] == 512, "T20a: 512 mappings");
             Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T20a: arena map count 512");
             Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 1, "T20a: arena PT frame count 1");
             Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T20a: arena reserved flag set");
+            Check(Scheduler._tasks.vmmArenaBaseVa[slot] != 0UL, "T20a: arena base VA recorded");
+            ulong firstSegVa = (ulong)rax;
             ulong usedAfterFirst = PhysicalMemory.Used;
 
             // ---- T20b: RegisterRegion failure on subsequent MEMGROW ---
@@ -1100,9 +1114,10 @@ namespace Osb.Kernel.Unit
             rax = Syscalls.TestMemGrow(512);
             Check(rax < 0, "T20b: second MEMGROW returns negative error code");
             Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T20b: arena reserved flag still set");
+            Check(Scheduler._tasks.vmmArenaBaseVa[slot] != 0UL, "T20b: arena base VA preserved after rollback");
             // First segment intact after rollback
             Check(Scheduler._tasks.userBlockCount[slot] == 1, "T20b: first ownership intact");
-            Check(Scheduler._tasks.regionCount[slot] == 1, "T20b: first region intact");
+            Check(Scheduler._tasks.regionCount[slot] == 6, "T20b: five initial + one MEMGROW region intact");
             Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20b: arena still reserved");
             Check(Scheduler._tasks.vmmMapCount[slot] == 512, "T20b: first mapping intact");
             Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T20b: arena map count intact");
@@ -1112,9 +1127,10 @@ namespace Osb.Kernel.Unit
 
             // ---- T20c: Successful MEMGROW after failure ---
             rax = Syscalls.TestMemGrow(512);
-            Check(rax == 1, "T20c: MEMGROW after failure succeeds");
+            Check(rax > 0, "T20c: MEMGROW after failure returns positive base VA");
+            Check((ulong)rax == firstSegVa + Layout.ArenaAlign, "T20c: second segment contiguous at ArenaAlign");
             Check(Scheduler._tasks.userBlockCount[slot] == 2, "T20c: two ownership records");
-            Check(Scheduler._tasks.regionCount[slot] == 2, "T20c: two region descriptors");
+            Check(Scheduler._tasks.regionCount[slot] == 7, "T20c: five initial + two MEMGROW regions");
             Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20c: arena still one reservation");
             Check(Scheduler._tasks.vmmMapCount[slot] == 1024, "T20c: 1024 mappings");
             Check(Scheduler._tasks.vmmArenaMapCount[slot] == 1024, "T20c: arena map count 1024");
@@ -1136,6 +1152,178 @@ namespace Osb.Kernel.Unit
             Scheduler._tasks.vmmArenaMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
             Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 21: MEMGROW arena capacity guarantee ---
+        // Correction C: before the first arena reservation is committed, the
+        // complete dedicated pool (mapping records + PT frames + PD frames +
+        // reservation metadata) must be guaranteed. Vmm.Unmap retains empty
+        // PT/PD frames, so unrelated map+unmap before the first MEMGROW must
+        // not prevent the arena from being created.
+        private static int TestMemGrowArenaCapacityGuarantee()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T21: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+            Scheduler.Current = slot;
+
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T21: block+pt"); return 1; }
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T21: initial regions registered");
+            Check(Scheduler._tasks.regionCount[slot] == 5, "T21: five initial region descriptors");
+
+            // ---- T21a: Unrelated map + unmap before first MEMGROW ---
+            // Allocate and map 256 pages of unrelated dynamic memory, then
+            // unmap them. Unmap retains empty PT/PD frames, consuming tracked
+            // table-frame capacity without consuming mapping records.
+            ulong resVa = Vmm.ReserveVa(cr3, 256 * Layout.FrameSize);
+            Check(resVa != 0UL, "T21a: unrelated reservation");
+            ulong unrelatedPhys = PhysicalMemory.Alloc(256, Layout.FrameSize);
+            Check(unrelatedPhys != 0UL, "T21a: unrelated phys");
+            int mapR = Vmm.Map(cr3, resVa, unrelatedPhys, 256, (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T21a: unrelated map succeeds");
+            int unmapR = Vmm.Unmap(cr3, resVa, 256);
+            Check(unmapR == 0, "T21a: unrelated unmap succeeds");
+            // Mapping count is back to 0, but PT/PD frames are still tracked.
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0, "T21a: mapping count back to 0");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] > 0, "T21a: PT frames still tracked after unmap");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] > 0, "T21a: PD frames still tracked after unmap");
+
+            // ---- T21b: First MEMGROW succeeds despite prior unrelated map/unmap ---
+            long rax = Syscalls.TestMemGrow(512);
+            Check(rax > 0, "T21b: first MEMGROW succeeds after unrelated map/unmap");
+            Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T21b: arena reserved");
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T21b: arena map count 512");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 1, "T21b: arena PT frame count 1");
+            Check(Scheduler._tasks.regionCount[slot] == 6, "T21b: five initial + one MEMGROW region");
+
+            // Cleanup.
+            for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxUserBlocks + b;
+                PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
+            }
+            PhysicalMemory.Free(unrelatedPhys, 256);
+            Vmm.ReleaseVa(cr3, resVa, 256 * Layout.FrameSize);
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 22: MEMGROW isArena validation ---
+        // Correction C: Vmm.Map(..., isArena: true) must not trust the boolean
+        // alone. It must validate the arena is reserved, the VA belongs to the
+        // exact arena, and the VA is arena-aligned.
+        private static int TestMemGrowIsArenaValidation()
+        {
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T22: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+            Scheduler.Current = slot;
+
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T22: block+pt"); return 1; }
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T22: initial regions registered");
+
+            // ---- T22a: isArena without a reserved arena is rejected ---
+            int mapR = Vmm.Map(cr3, Layout.DynamicUserBase, 0, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22a: isArena without reserved arena rejected");
+
+            // ---- T22b: Reserve an arena, then map outside it is rejected ---
+            // First MEMGROW creates the arena.
+            long rax = Syscalls.TestMemGrow(512);
+            Check(rax > 0, "T22b: first MEMGROW succeeds");
+            ulong arenaBase = Scheduler._tasks.vmmArenaBaseVa[slot];
+            Check(arenaBase != 0UL, "T22b: arena base VA recorded");
+
+            // Map 2 MiB at an address outside the arena (past arena end).
+            ulong outsideVa = arenaBase + Layout.ArenaSize;
+            Check(outsideVa < Layout.DynamicUserLimit, "T22b: outside VA within dynamic range");
+            ulong outsidePhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(outsidePhys != 0UL, "T22b: outside phys");
+            mapR = Vmm.Map(cr3, outsideVa, outsidePhys, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22b: isArena outside arena rejected");
+            PhysicalMemory.Free(outsidePhys, 512);
+
+            // ---- T22c: isArena with misaligned VA is rejected ---
+            ulong misalignedVa = arenaBase + 0x1000; // 4 KiB, not 2 MiB aligned
+            ulong misalignedPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(misalignedPhys != 0UL, "T22c: misaligned phys");
+            mapR = Vmm.Map(cr3, misalignedVa, misalignedPhys, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22c: isArena misaligned VA rejected");
+            PhysicalMemory.Free(misalignedPhys, 512);
+
+            // Cleanup.
+            for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxUserBlocks + b;
+                PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
+            }
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
             PhysicalMemory.Free(block, Layout.BlockFrames);
             PhysicalMemory.Free(pt, 3);
             Scheduler._tasks.state[slot] = Layout.TaskFree;

@@ -145,14 +145,36 @@ internal static unsafe partial class Scheduler
     // before CommitTask so a failure leaves no stale descriptors behind.
     // Boundaries use canonical Layout.cs constants; no numeric addresses are
     // duplicated. The stack is NOT registered (deferred to MM.6).
+    //
+    // regionProt represents LOGICAL region policy, not effective hardware
+    // permissions. The initial 2 MiB user block is mapped by AddressSpace.Finish
+    // as a single 2 MiB page with P|RW|US, so every region—including the
+    // Reserved Gap (regionProt = 0)—is still hardware-accessible through that
+    // mapping. RegionKindReserved identifies the logical reserved area; it does
+    // not impose a hardware protection boundary.
+    //
+    // regionBasePhys is the exact physical byte address corresponding to
+    // regionBaseVa (block-relative offset added to the ublock base). It is NOT
+    // necessarily 4 KiB aligned: the Key Event Slot begins at offset 0x1FFFF0
+    // within the shared final page. Consumers must not treat regionBasePhys as
+    // a page-aligned frame base.
+    //
+    // regionFrameCount represents logical 4 KiB page coverage, not physical
+    // ownership. The Heap uses floor division and does not count the shared
+    // final page; the Key Event Slot assigns exactly 1 frame for that shared
+    // page, so Heap(127) + KeyEventSlot(1) = 128 = full block coverage.
+    // Descriptors are non-owning: this never allocates or frees physical frames.
     public static bool RegisterInitialRegions(int slot, ulong block)
     {
         if (slot < 0 || slot >= Count) return false;
         int rc = _tasks.regionCount[slot];
         byte protRwU = (byte)(Vmm.ProtReadWrite | Vmm.ProtUser);
 
+        // Preflight: all five descriptors must fit before writing any.
+        // If registration cannot succeed, no descriptor state is mutated.
+        if (rc + 5 > MaxRegions) return false;
+
         // 1. Code/Data: [UserBase, UserStackTop) — backed by ublock at offset 0.
-        if (rc >= MaxRegions) return false;
         int idx = slot * MaxRegions + rc;
         _tasks.regionBaseVa[idx] = Layout.UserBase;
         _tasks.regionLimitVa[idx] = Layout.UserStackTop;
@@ -163,7 +185,6 @@ internal static unsafe partial class Scheduler
         rc++;
 
         // 2. TLS: [UserTlsBase, UserTlsSlotsEnd) — backed by ublock at TLS offset.
-        if (rc >= MaxRegions) return false;
         idx = slot * MaxRegions + rc;
         _tasks.regionBaseVa[idx] = Layout.UserTlsBase;
         _tasks.regionLimitVa[idx] = Layout.UserTlsSlotsEnd;
@@ -175,13 +196,14 @@ internal static unsafe partial class Scheduler
 
         // 3. Reserved Gap: [UserTlsSlotsEnd, UserTlsReservationEnd) — logical
         //    reserved region, not a separately owned physical allocation.
-        if (rc >= MaxRegions) return false;
+        //    regionProt = 0 means "no logical access"; it does NOT change the
+        //    hardware mapping (the 2 MiB user block is still P|RW|US).
         idx = slot * MaxRegions + rc;
         _tasks.regionBaseVa[idx] = Layout.UserTlsSlotsEnd;
         _tasks.regionLimitVa[idx] = Layout.UserTlsReservationEnd;
         _tasks.regionBasePhys[idx] = block + (Layout.UserTlsSlotsEnd - Layout.UserBase);
         _tasks.regionFrameCount[idx] = (int)((Layout.UserTlsReservationEnd - Layout.UserTlsSlotsEnd) / Layout.FrameSize);
-        _tasks.regionProt[idx] = 0; // no access
+        _tasks.regionProt[idx] = 0; // no logical access (logical policy only)
         _tasks.regionKind[idx] = RegionKindReserved;
         rc++;
 
@@ -190,7 +212,6 @@ internal static unsafe partial class Scheduler
         // The heap ends at UserTlsHeapEnd (0x21FFFF0), which is not page-aligned;
         // the trailing partial page is shared with the Key Event Slot and is
         // counted there (region 5), not here, to avoid double-counting.
-        if (rc >= MaxRegions) return false;
         idx = slot * MaxRegions + rc;
         _tasks.regionBaseVa[idx] = Layout.UserTlsReservationEnd;
         _tasks.regionLimitVa[idx] = Layout.UserTlsHeapEnd;
@@ -205,8 +226,9 @@ internal static unsafe partial class Scheduler
         // uses floor division and does not count this shared page; this
         // descriptor assigns it exactly 1 frame so that
         // Heap(127) + KeyEventSlot(1) == (UserLimit - UserTlsReservationEnd)/4096 = 128.
-        // Descriptors are non-owning: this never frees physical memory.
-        if (rc >= MaxRegions) return false;
+        // regionBasePhys = block + 0x1FFFF0 (not 4 KiB aligned): it is the exact
+        // byte address, not the first backing frame. Descriptors are non-owning:
+        // this never frees physical memory.
         idx = slot * MaxRegions + rc;
         _tasks.regionBaseVa[idx] = Layout.UserTlsHeapEnd;
         _tasks.regionLimitVa[idx] = Layout.UserLimit;

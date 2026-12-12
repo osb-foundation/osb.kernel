@@ -112,9 +112,19 @@ namespace Osb.Kernel.Cpu
             bool arenaExists = Scheduler._tasks.vmmArenaReserved[slot] != 0;
             if (!arenaExists)
             {
-                // Ensure enough unreserved capacity exists for the full dedicated
-                // arena pool. Unrelated mappings created before the arena must not
-                // consume the pool; if there is not enough room, MEMGROW fails.
+                // Guarantee the complete dedicated arena pool before making any
+                // persistent change. Unrelated mappings created before the arena
+                // may have consumed tracked PT/PD frames (Vmm.Unmap retains
+                // empty tables), so vmmMapCount == 0 does not imply table-frame
+                // capacity is free. Empty retained tables can be reclassified;
+                // only frames actively referenced by mappings count against the
+                // dedicated pool. Reject before any allocation if the full
+                // pool cannot be guaranteed.
+                if (!Vmm.CanGuaranteeArenaPool(slot))
+                {
+                    frame[14] = unchecked((ulong)-6); // ENOMEM
+                    return;
+                }
                 if (Scheduler._tasks.vmmMapCount[slot] + Scheduler.ArenaReservedMappings > Scheduler.MaxMappings)
                 {
                     frame[14] = unchecked((ulong)-6); // ENOMEM
@@ -160,8 +170,8 @@ namespace Osb.Kernel.Cpu
             }
             else
             {
-                // Find the existing arena base VA for subsequent segments.
-                baseArenaVa = GetArenaBaseVa(slot);
+                // Existing arena: base VA from the dedicated per-slot field.
+                baseArenaVa = Scheduler._tasks.vmmArenaBaseVa[slot];
                 if (baseArenaVa == 0UL)
                 {
                     // Arena reservation missing - cannot proceed.
@@ -205,40 +215,23 @@ namespace Osb.Kernel.Cpu
             if (!Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, FramesPer2MiB, RegionProt, RegionKindMemGrow))
             {
                 // Map succeeded but region registration failed. Undo Map completely:
-                // clear PTEs and mapping records, free PT/PD frames allocated by
-                // Map, and restore all arena accounting counters to their
-                // pre-Map state. No counter is decremented blindly: PT/PD frames
-                // are freed only for the entries Map registered in this call.
-                int unmapResult = Vmm.Unmap(Scheduler._tasks.cr3[slot], segVa, FramesPer2MiB);
+                // UnmapAndReleaseTables clears PTEs and mapping records, then
+                // unlinks and frees PT/PD frames child-before-parent (PD[pdIndex]
+                // cleared before PT freed, PDPT[pdptIndex] cleared before PD freed),
+                // so no stale present parent entry references a freed frame. It
+                // restores all VMM tracking arrays and counts to pre-Map state.
+                int unmapResult = Vmm.UnmapAndReleaseTables(Scheduler._tasks.cr3[slot], segVa, FramesPer2MiB);
                 if (unmapResult < 0)
                 {
-                    // Unmap should never fail here (we just mapped these pages).
-                    // Treat as a kernel invariant violation: halt rather than leak
-                    // or leave inconsistent accounting.
+                    // UnmapAndReleaseTables should never fail here (we just mapped
+                    // these pages). Treat as a kernel invariant violation: halt
+                    // rather than leak or leave inconsistent accounting.
                     Osb.Kernel.Hardware.NativeMethods.cli();
                     for (;;) Osb.Kernel.Hardware.NativeMethods.hlt_cpu();
                 }
 
-                // Free PT frames allocated by Map in this call (registered entries
-                // only; Phase A allocations that were never registered were already
-                // freed by Map's internal rollback on failure, which did not occur).
-                for (int b = ptFramesBefore; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
-                {
-                    int idx = slot * Scheduler.MaxPtFrames + b;
-                    PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[idx], 1);
-                }
-                Scheduler._tasks.vmmPtFrameCount[slot] = ptFramesBefore;
-
-                // Free PD frames allocated by Map in this call.
-                for (int b = pdFramesBefore; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
-                {
-                    int idx = slot * Scheduler.MaxPdFrames + b;
-                    PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[idx], 1);
-                }
-                Scheduler._tasks.vmmPdFrameCount[slot] = pdFramesBefore;
-
-                // Restore mapping count (Unmap already decremented it; restore for
-                // explicitness and symmetry with the pre-Map state).
+                // Restore mapping count (UnmapAndReleaseTables already decremented
+                // it; restore for explicitness and symmetry with the pre-Map state).
                 Scheduler._tasks.vmmMapCount[slot] = mappingsBefore;
 
                 // Restore dedicated arena accounting counters.
@@ -252,6 +245,7 @@ namespace Osb.Kernel.Cpu
                 {
                     Vmm.ReleaseVa(Scheduler._tasks.cr3[slot], baseArenaVa, Layout.ArenaSize);
                     Scheduler._tasks.vmmArenaReserved[slot] = 0;
+                    Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
                 }
 
                 Scheduler.RemoveLastUserFrames(slot);
@@ -263,31 +257,19 @@ namespace Osb.Kernel.Cpu
             frame[14] = segVa; // Return mapped virtual base address
         }
 
-        // Find the MM.3 arena reservation base VA for a slot, if present.
-        private static ulong GetArenaBaseVa(int slot)
-        {
-            int count = Scheduler._tasks.vmmReserveCount[slot];
-            for (int i = 0; i < count; i++)
-            {
-                ulong rb = Vmm.ReserveBase(slot, i);
-                ulong rs = Vmm.ReserveSize(slot, i);
-                if (rs == Layout.ArenaSize) return rb;
-            }
-            return 0UL;
-        }
 #if TEST_HOST
         // TEST_HOST seam: invoke the production HandleMemGrow transaction through
-        // a synthetic register frame, exactly as the INT 21h dispatch would. Returns
-        // the RAX value: base VA on success (>0), negative error code on failure.
-        // The seam is TEST_HOST-only and excluded from production/freestanding
-        // builds; it does not duplicate the production transaction.
-        internal static int TestMemGrow(ulong requestedFrames)
+        // a synthetic register frame, exactly as the INT 21h dispatch would.
+        // Returns the exact signed 64-bit RAX value: base VA on success (>0),
+        // negative error code on failure. The seam is TEST_HOST-only and excluded
+        // from production/freestanding builds; it does not duplicate the
+        // production transaction.
+        internal static long TestMemGrow(ulong requestedFrames)
         {
             ulong* frame = stackalloc ulong[16];
             frame[9] = requestedFrames;
             HandleMemGrow(frame);
-            long rax = (long)frame[14];
-            return rax < 0 ? (int)rax : 1; // 1 on success, negative error code on failure
+            return (long)frame[14]; // exact signed 64-bit RAX
         }
 #endif
     }

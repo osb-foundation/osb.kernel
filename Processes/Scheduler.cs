@@ -144,6 +144,7 @@ internal static unsafe partial class Scheduler
         public fixed int   vmmArenaPtFrameCount[Count]; // PT frames consumed by arena segments
         public fixed int   vmmArenaPdFrameCount[Count]; // PD frames consumed by arena segments
         public fixed int   vmmArenaReserved[Count];     // 1 = dedicated arena pool reserved for this slot
+        public fixed ulong vmmArenaBaseVa[Count];       // base VA of the dedicated arena reservation (0 if none)
     }
 
     private unsafe struct StackPool { public fixed byte bytes[Count * Layout.StackSize]; }
@@ -213,6 +214,7 @@ internal static unsafe partial class Scheduler
             _tasks.vmmArenaPtFrameCount[i] = 0;
             _tasks.vmmArenaPdFrameCount[i] = 0;
             _tasks.vmmArenaReserved[i] = 0;
+            _tasks.vmmArenaBaseVa[i] = 0;
         }
         // Slot 0 is the shell/console, running on the boot stack in the kernel
         // address space. Its saved SP is captured by the first osb_switch out.
@@ -621,6 +623,7 @@ t.NameLen = n;
         _tasks.vmmArenaPtFrameCount[slot] = 0;
         _tasks.vmmArenaPdFrameCount[slot] = 0;
         _tasks.vmmArenaReserved[slot] = 0;
+        _tasks.vmmArenaBaseVa[slot] = 0;
     }
 
     // Reclaim every MEMGROW block owned by a slot via PMM.

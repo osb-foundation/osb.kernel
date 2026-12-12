@@ -218,9 +218,13 @@ namespace Osb.Kernel.Cpu
                 // UnmapAndReleaseTables clears PTEs and mapping records, then
                 // unlinks and frees PT/PD frames child-before-parent (PD[pdIndex]
                 // cleared before PT freed, PDPT[pdptIndex] cleared before PD freed),
-                // so no stale present parent entry references a freed frame. It
-                // restores all VMM tracking arrays and counts to pre-Map state.
-                int unmapResult = Vmm.UnmapAndReleaseTables(Scheduler._tasks.cr3[slot], segVa, FramesPer2MiB);
+                // so no stale present parent entry references a freed frame. Only
+                // frames allocated by this transaction (index >= ptFramesBefore /
+                // pdFramesBefore) are released; pre-existing empty tables are
+                // preserved. It restores all VMM tracking arrays and counts to
+                // pre-Map state.
+                int unmapResult = Vmm.UnmapAndReleaseTables(Scheduler._tasks.cr3[slot], segVa, FramesPer2MiB,
+                    ptFramesBefore, pdFramesBefore);
                 if (unmapResult < 0)
                 {
                     // UnmapAndReleaseTables should never fail here (we just mapped

@@ -168,6 +168,7 @@ internal static unsafe partial class Scheduler
     {
         if (slot < 0 || slot >= Count) return false;
         int rc = _tasks.regionCount[slot];
+        if (rc < 0) return false;
         byte protRwU = (byte)(Vmm.ProtReadWrite | Vmm.ProtUser);
 
         // Preflight: all five descriptors must fit before writing any.

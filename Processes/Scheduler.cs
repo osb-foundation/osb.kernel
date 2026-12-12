@@ -129,6 +129,16 @@ internal static unsafe partial class Scheduler
         // owns the PD[pdIndex] entry linking into it. Needed to unlink page
         // tables transactionally and to validate ownership on release.
         public fixed ulong vmmPtParentPd[Count * MaxPtFrames];
+#if TEST_HOST
+        // TEST_HOST-only page-table content model for hierarchy verification.
+        // Models whether PDPT[pdptIndex] and PD[pdIndex] entries are present
+        // (linked to a child frame) without performing raw physical memory
+        // writes. Indexing:
+        //   vmmPdptPresent[slot * 512 + pdptIndex]     -> PDPT entry present
+        //   vmmPdPresent[slot * MaxPdFrames * 512 + pdFrameIdx * 512 + pdIndex] -> PD entry present
+        public fixed byte vmmPdptPresent[Count * 512];
+        public fixed byte vmmPdPresent[Count * MaxPdFrames * 512];
+#endif
         // Memory regions (MM.3): per-slot bounded region descriptors.
         // Each slot owns its own region metadata; descriptors are non-owning
         // references to frames owned by ublock or userBlocks[].
@@ -215,6 +225,10 @@ internal static unsafe partial class Scheduler
             _tasks.vmmArenaPdFrameCount[i] = 0;
             _tasks.vmmArenaReserved[i] = 0;
             _tasks.vmmArenaBaseVa[i] = 0;
+#if TEST_HOST
+            for (int p = 0; p < 512; p++) _tasks.vmmPdptPresent[i * 512 + p] = 0;
+            for (int p = 0; p < MaxPdFrames * 512; p++) _tasks.vmmPdPresent[i * MaxPdFrames * 512 + p] = 0;
+#endif
         }
         // Slot 0 is the shell/console, running on the boot stack in the kernel
         // address space. Its saved SP is captured by the first osb_switch out.
@@ -624,6 +638,10 @@ t.NameLen = n;
         _tasks.vmmArenaPdFrameCount[slot] = 0;
         _tasks.vmmArenaReserved[slot] = 0;
         _tasks.vmmArenaBaseVa[slot] = 0;
+#if TEST_HOST
+        for (int p = 0; p < 512; p++) _tasks.vmmPdptPresent[slot * 512 + p] = 0;
+        for (int p = 0; p < MaxPdFrames * 512; p++) _tasks.vmmPdPresent[slot * MaxPdFrames * 512 + p] = 0;
+#endif
     }
 
     // Reclaim every MEMGROW block owned by a slot via PMM.

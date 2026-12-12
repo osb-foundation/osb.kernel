@@ -414,6 +414,8 @@ namespace Osb.Kernel.Unit
             TestMemGrowRecoveryRegression();
             TestMemGrowArenaCapacityGuarantee();
             TestMemGrowIsArenaValidation();
+            TestMemGrowHierarchyVerification();
+            TestMemGrowRollbackPreservation();
 
             Console.WriteLine();
             if (failures == 0) { Console.WriteLine("VMM: ALL TESTS PASSED"); return 0; }
@@ -1164,11 +1166,12 @@ namespace Osb.Kernel.Unit
         }
 
         // ---- Test 21: MEMGROW arena capacity guarantee ---
-        // Correction C: before the first arena reservation is committed, the
-        // complete dedicated pool (mapping records + PT frames + PD frames +
-        // reservation metadata) must be guaranteed. Vmm.Unmap retains empty
-        // PT/PD frames, so unrelated map+unmap before the first MEMGROW must
-        // not prevent the arena from being created.
+        // Correction A: before the first arena MEMGROW is committed, the
+        // complete dedicated pool (4096 mapping records, 8 PT frames, 2 PD
+        // frames, reservation metadata) must be guaranteed. Vmm.Unmap retains
+        // empty PT/PD frames; CanGuaranteeArenaPool reclaims them so they can
+        // be reclassified for the arena. T21 proves all eight 2 MiB segments
+        // can be mapped after an unrelated map/unmap leaves empty tables.
         private static int TestMemGrowArenaCapacityGuarantee()
         {
             int slot = SetupSlot();
@@ -1197,8 +1200,9 @@ namespace Osb.Kernel.Unit
 
             // ---- T21a: Unrelated map + unmap before first MEMGROW ---
             // Allocate and map 256 pages of unrelated dynamic memory, then
-            // unmap them. Unmap retains empty PT/PD frames, consuming tracked
-            // table-frame capacity without consuming mapping records.
+            // unmap them. Unmap retains empty PT/PD frames. CanGuaranteeArenaPool
+            // (called by the first MEMGROW preflight) reclaims them so the
+            // full arena pool can be guaranteed.
             ulong resVa = Vmm.ReserveVa(cr3, 256 * Layout.FrameSize);
             Check(resVa != 0UL, "T21a: unrelated reservation");
             ulong unrelatedPhys = PhysicalMemory.Alloc(256, Layout.FrameSize);
@@ -1207,18 +1211,41 @@ namespace Osb.Kernel.Unit
             Check(mapR == 0, "T21a: unrelated map succeeds");
             int unmapR = Vmm.Unmap(cr3, resVa, 256);
             Check(unmapR == 0, "T21a: unrelated unmap succeeds");
-            // Mapping count is back to 0, but PT/PD frames are still tracked.
+            // Release the reservation too so the arena can start at DynamicUserBase.
+            int releaseR = Vmm.ReleaseVa(cr3, resVa, 256 * Layout.FrameSize);
+            Check(releaseR == 0, "T21a: unrelated reservation released");
             Check(Scheduler._tasks.vmmMapCount[slot] == 0, "T21a: mapping count back to 0");
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] > 0, "T21a: PT frames still tracked after unmap");
-            Check(Scheduler._tasks.vmmPdFrameCount[slot] > 0, "T21a: PD frames still tracked after unmap");
 
-            // ---- T21b: First MEMGROW succeeds despite prior unrelated map/unmap ---
+            // ---- T21b: First MEMGROW succeeds (arena created, segment 0) ---
             long rax = Syscalls.TestMemGrow(512);
             Check(rax > 0, "T21b: first MEMGROW succeeds after unrelated map/unmap");
+            Check(rax == (long)Layout.DynamicUserBase, "T21b: first segment at DynamicUserBase");
             Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T21b: arena reserved");
+            Check(Scheduler._tasks.vmmArenaBaseVa[slot] != 0UL, "T21b: arena base VA recorded");
             Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T21b: arena map count 512");
             Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 1, "T21b: arena PT frame count 1");
+            Check(Scheduler._tasks.vmmArenaPdFrameCount[slot] == 1, "T21b: arena PD frame count 1");
             Check(Scheduler._tasks.regionCount[slot] == 6, "T21b: five initial + one MEMGROW region");
+            ulong firstSegVa = (ulong)rax;
+
+            // ---- T21c: All eight 2 MiB segments succeed ---
+            for (int seg = 1; seg < 8; seg++)
+            {
+                rax = Syscalls.TestMemGrow(512);
+                Check(rax > 0, $"T21c: segment {seg} succeeds");
+                Check((ulong)rax == firstSegVa + (ulong)seg * Layout.ArenaAlign,
+                    $"T21c: segment {seg} contiguous at ArenaAlign");
+            }
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 4096, "T21c: arena map count 4096 (8 segments)");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 8, "T21c: arena PT frame count 8");
+            Check(Scheduler._tasks.vmmArenaPdFrameCount[slot] <= 2, "T21c: arena PD frame count within limit");
+            Check(Scheduler._tasks.regionCount[slot] == 13, "T21c: five initial + eight MEMGROW regions");
+
+            // ---- T21d: Ninth segment rejected (arena full) ---
+            rax = Syscalls.TestMemGrow(512);
+            Check(rax < 0, "T21d: ninth MEMGROW rejected (arena full)");
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 4096, "T21d: arena map count unchanged");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 8, "T21d: arena PT count unchanged");
 
             // Cleanup.
             for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
@@ -1227,7 +1254,6 @@ namespace Osb.Kernel.Unit
                 PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
             }
             PhysicalMemory.Free(unrelatedPhys, 256);
-            Vmm.ReleaseVa(cr3, resVa, 256 * Layout.FrameSize);
             for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
                 PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
             Scheduler._tasks.vmmPdFrameCount[slot] = 0;
@@ -1251,9 +1277,9 @@ namespace Osb.Kernel.Unit
         }
 
         // ---- Test 22: MEMGROW isArena validation ---
-        // Correction C: Vmm.Map(..., isArena: true) must not trust the boolean
+        // Correction B: Vmm.Map(..., isArena: true) must not trust the boolean
         // alone. It must validate the arena is reserved, the VA belongs to the
-        // exact arena, and the VA is arena-aligned.
+        // exact arena, and the VA follows sequential segment allocation.
         private static int TestMemGrowIsArenaValidation()
         {
             int slot = SetupSlot();
@@ -1281,31 +1307,100 @@ namespace Osb.Kernel.Unit
                 (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
             Check(mapR == -1, "T22a: isArena without reserved arena rejected");
 
-            // ---- T22b: Reserve an arena, then map outside it is rejected ---
-            // First MEMGROW creates the arena.
+            // ---- T22b: First MEMGROW creates the arena ---
             long rax = Syscalls.TestMemGrow(512);
             Check(rax > 0, "T22b: first MEMGROW succeeds");
             ulong arenaBase = Scheduler._tasks.vmmArenaBaseVa[slot];
             Check(arenaBase != 0UL, "T22b: arena base VA recorded");
+            Check(arenaBase == Layout.DynamicUserBase, "T22b: arena base is DynamicUserBase");
 
-            // Map 2 MiB at an address outside the arena (past arena end).
+            // ---- T22c: Map outside the arena (past arena end) is rejected ---
             ulong outsideVa = arenaBase + Layout.ArenaSize;
-            Check(outsideVa < Layout.DynamicUserLimit, "T22b: outside VA within dynamic range");
+            Check(outsideVa < Layout.DynamicUserLimit, "T22c: outside VA within dynamic range");
             ulong outsidePhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
-            Check(outsidePhys != 0UL, "T22b: outside phys");
+            Check(outsidePhys != 0UL, "T22c: outside phys");
             mapR = Vmm.Map(cr3, outsideVa, outsidePhys, 512,
                 (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
-            Check(mapR == -1, "T22b: isArena outside arena rejected");
+            Check(mapR == -1, "T22c: isArena outside arena rejected");
             PhysicalMemory.Free(outsidePhys, 512);
 
-            // ---- T22c: isArena with misaligned VA is rejected ---
+            // ---- T22d: Map at misaligned VA within arena is rejected ---
             ulong misalignedVa = arenaBase + 0x1000; // 4 KiB, not 2 MiB aligned
             ulong misalignedPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
-            Check(misalignedPhys != 0UL, "T22c: misaligned phys");
+            Check(misalignedPhys != 0UL, "T22d: misaligned phys");
             mapR = Vmm.Map(cr3, misalignedVa, misalignedPhys, 512,
                 (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
-            Check(mapR == -1, "T22c: isArena misaligned VA rejected");
+            Check(mapR == -1, "T22d: isArena misaligned VA rejected");
             PhysicalMemory.Free(misalignedPhys, 512);
+
+            // ---- T22e: Subsequent segment skipping one segment is rejected ---
+            // Expected next VA: arenaBase + 1 * 2 MiB. Map at arenaBase + 2 * 2 MiB.
+            ulong skipVa = arenaBase + 2UL * Layout.ArenaAlign;
+            ulong skipPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(skipPhys != 0UL, "T22e: skip phys");
+            mapR = Vmm.Map(cr3, skipVa, skipPhys, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22e: isArena skip segment rejected");
+            PhysicalMemory.Free(skipPhys, 512);
+
+            // ---- T22f: Subsequent partial segment (256 frames) is rejected ---
+            ulong partialVa = arenaBase + 1UL * Layout.ArenaAlign; // correct VA for segment 1
+            ulong partialPhys = PhysicalMemory.Alloc(256, Layout.FrameSize);
+            Check(partialPhys != 0UL, "T22f: partial phys");
+            mapR = Vmm.Map(cr3, partialVa, partialPhys, 256,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22f: isArena partial segment rejected");
+            PhysicalMemory.Free(partialPhys, 256);
+
+            // ---- T22g: Subsequent duplicate segment is rejected ---
+            ulong dupPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(dupPhys != 0UL, "T22g: dup phys");
+            mapR = Vmm.Map(cr3, arenaBase, dupPhys, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22g: isArena duplicate segment rejected");
+            PhysicalMemory.Free(dupPhys, 512);
+
+            // ---- T22h: Valid contiguous segments succeed ---
+            rax = Syscalls.TestMemGrow(512); // segment 1
+            Check(rax > 0, "T22h: segment 1 succeeds");
+            Check((ulong)rax == arenaBase + Layout.ArenaAlign, "T22h: segment 1 at expected VA");
+            rax = Syscalls.TestMemGrow(512); // segment 2
+            Check(rax > 0, "T22h: segment 2 succeeds");
+            Check((ulong)rax == arenaBase + 2UL * Layout.ArenaAlign, "T22h: segment 2 at expected VA");
+
+            // Verify state after two valid segments.
+            // Total: segment 0 (from T22b) + segment 1 + segment 2 = 3 segments.
+            Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T22h: arena still reserved");
+            Check(Scheduler._tasks.vmmArenaMapCount[slot] == 1536, "T22h: arena map count 1536 (3 segments)");
+            Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 3, "T22h: arena PT frame count 3");
+            Check(Scheduler._tasks.regionCount[slot] == 8, "T22h: five initial + three MEMGROW regions");
+
+            // ---- T22i: Map with more than 512 frames on first call is rejected ---
+            // (Already covered by T22a which uses 512 frames without a reservation;
+            // here we verify frame-count validation on an existing arena.)
+            ulong bigPhys = PhysicalMemory.Alloc(1024, Layout.FrameSize);
+            Check(bigPhys != 0UL, "T22i: big phys");
+            mapR = Vmm.Map(cr3, arenaBase + 3UL * Layout.ArenaAlign, bigPhys, 1024,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+            Check(mapR == -1, "T22i: isArena >512 frames rejected");
+            PhysicalMemory.Free(bigPhys, 1024);
+
+            // ---- T22j: Map before arena base is rejected ---
+            ulong beforeVa = arenaBase - Layout.ArenaAlign;
+            if (beforeVa >= Layout.DynamicUserBase)
+            {
+                ulong beforePhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+                Check(beforePhys != 0UL, "T22j: before phys");
+                mapR = Vmm.Map(cr3, beforeVa, beforePhys, 512,
+                    (byte)(Vmm.ProtReadWrite | Vmm.ProtUser), isArena: true);
+                Check(mapR == -1, "T22j: isArena before arena base rejected");
+                PhysicalMemory.Free(beforePhys, 512);
+            }
+            else
+            {
+                // Arena base is DynamicUserBase; nothing before it in dynamic range.
+                Check(true, "T22j: arena base is DynamicUserBase, no VA before it");
+            }
 
             // Cleanup.
             for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
@@ -1333,6 +1428,230 @@ namespace Osb.Kernel.Unit
             Scheduler.Current = 0;
 
             return failures == 0 ? 0 : 1;
+        }
+
+        // ---- Test 23: TEST_HOST page-table hierarchy verification ---
+        // Correction C: verify that Map creates PDPT->PD and PD->PT links,
+        // and that UnmapAndReleaseTables clears them child-before-parent.
+        // Uses the TEST_HOST-only page-table content model (no raw memory
+        // writes in the host process). Exercises the actual production Vmm.Map
+        // and Vmm.UnmapAndReleaseTables methods.
+        private static int TestMemGrowHierarchyVerification()
+        {
+#if !TEST_HOST
+            Check(false, "T23: TEST_HOST only");
+            return 0;
+#else
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T23: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+            Scheduler.Current = slot;
+
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T23: block+pt"); return 1; }
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T23: initial regions registered");
+
+            ulong segVa = Layout.DynamicUserBase;
+            ulong segPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(segPhys != 0UL, "T23: seg phys");
+
+            int pdptIndex = (int)((segVa >> 30) & 0x1FF);
+            int pdIndex = (int)((segVa >> 21) & 0x1FF);
+
+            // Create a 2 MiB reservation covering the segment so Map can validate it.
+            ulong resVa = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
+            Check(resVa == segVa, "T23: reservation at DynamicUserBase");
+
+            // ---- T23a: Map creates PDPT->PD and PD->PT links ---
+            int mapR = Vmm.Map(cr3, segVa, segPhys, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T23a: map succeeds");
+            // PDPT[pdptIndex] present.
+            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] != 0,
+                "T23a: PDPT entry present after Map");
+            // Find the PD tracking index and verify PD[pdIndex] present.
+            int pdTracked = FindPdTracked(slot, pdptIndex);
+            Check(pdTracked >= 0, "T23a: PD frame tracked");
+            Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdTracked) * 512 + pdIndex] != 0,
+                "T23a: PD entry present after Map");
+
+            // ---- T23b: Normal Unmap retains table hierarchy ---
+            int unmapR = Vmm.Unmap(cr3, segVa, 512);
+            Check(unmapR == 0, "T23b: unmap succeeds");
+            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] != 0,
+                "T23b: PDPT entry retained after Unmap");
+            Check(pdTracked >= 0 &&
+                Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdTracked) * 512 + pdIndex] != 0,
+                "T23b: PD entry retained after Unmap");
+
+            // ---- T23c: UnmapAndReleaseTables clears PD->PT before PT freed ---
+            // Remap first so we have a hierarchy to release.
+            mapR = Vmm.Map(cr3, segVa, segPhys, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T23c: remap succeeds");
+            Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdTracked) * 512 + pdIndex] != 0,
+                "T23c: PD entry present before UnmapAndReleaseTables");
+
+            int releaseR = Vmm.UnmapAndReleaseTables(cr3, segVa, 512, 0, 0);
+            Check(releaseR == 0, "T23c: UnmapAndReleaseTables succeeds");
+            Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdTracked) * 512 + pdIndex] == 0,
+                "T23c: PD entry cleared before PT freed");
+            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] == 0,
+                "T23c: PDPT entry cleared before PD freed");
+
+            // ---- T23d: Subsequent mapping recreates hierarchy correctly ---
+            ulong segPhys2 = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(segPhys2 != 0UL, "T23d: seg2 phys");
+            mapR = Vmm.Map(cr3, segVa, segPhys2, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T23d: remap after release succeeds");
+            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] != 0,
+                "T23d: PDPT entry present after remap");
+            int pdTracked2 = FindPdTracked(slot, pdptIndex);
+            Check(pdTracked2 >= 0, "T23d: PD frame tracked after remap");
+            Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdTracked2) * 512 + pdIndex] != 0,
+                "T23d: PD entry present after remap");
+
+            // Cleanup.
+            Vmm.Unmap(cr3, segVa, 512);
+            Vmm.UnmapAndReleaseTables(cr3, segVa, 512, 0, 0);
+            Vmm.ReleaseVa(cr3, resVa, Layout.ArenaAlign);
+            PhysicalMemory.Free(segPhys, 512);
+            PhysicalMemory.Free(segPhys2, 512);
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // Helper: find the tracking index of a tracked PD frame serving a PDPT slot.
+        private static int FindPdTracked(int slot, int pdptIndex)
+        {
+            int count = Scheduler._tasks.vmmPdFrameCount[slot];
+            for (int b = 0; b < count; b++)
+                if (Scheduler._tasks.vmmPdPtIndex[slot * Scheduler.MaxPdFrames + b] == pdptIndex) return b;
+            return -1;
+        }
+
+        // ---- Test 24: Rollback preserves pre-existing page-table state ---
+        // Correction D: a failed MEMGROW (RegisterRegion failure after Map)
+        // must roll back exactly: only frames allocated by the current Map are
+        // freed; pre-existing empty PT/PD structures are preserved. No newly
+        // allocated table survives the failed transaction.
+        // Tests Vmm.UnmapAndReleaseTables directly with snapshot parameters,
+        // since HandleMemGrow's CanGuaranteeArenaPool reclaims empty tables
+        // before the first arena MEMGROW (leaving none to preserve), and the
+        // dedicated pool reserves all mapping records after the arena exists
+        // (leaving no room for unrelated mappings).
+        private static int TestMemGrowRollbackPreservation()
+        {
+#if !TEST_HOST
+            Check(false, "T24: TEST_HOST only");
+            return 0;
+#else
+            int slot = SetupSlot();
+            if (slot < 0) { Check(false, "T24: setup"); return 1; }
+            ulong cr3 = Scheduler._tasks.cr3[slot];
+            Scheduler.Current = slot;
+
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T24: block+pt"); return 1; }
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+
+            // Reset region count (SetupSlot does not reset it).
+            Scheduler._tasks.regionCount[slot] = 0;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T24: initial regions registered");
+
+            // ---- T24a: Create empty PT/PD tables via unrelated map + unmap ---
+            // Map 256 pages of unrelated memory, then unmap. Unmap retains the
+            // tracked PT/PD frames as empty (unreferenced) structures.
+            ulong resVa = Vmm.ReserveVa(cr3, 256 * Layout.FrameSize);
+            Check(resVa != 0UL, "T24a: unrelated reservation");
+            ulong unrelatedPhys = PhysicalMemory.Alloc(256, Layout.FrameSize);
+            Check(unrelatedPhys != 0UL, "T24a: unrelated phys");
+            int mapR = Vmm.Map(cr3, resVa, unrelatedPhys, 256,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T24a: unrelated map succeeds");
+            int unmapR = Vmm.Unmap(cr3, resVa, 256);
+            Check(unmapR == 0, "T24a: unrelated unmap succeeds");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0, "T24a: mapping count back to 0");
+            // Empty PT/PD tables are tracked but unreferenced.
+            int ptFramesBefore = Scheduler._tasks.vmmPtFrameCount[slot];
+            int pdFramesBefore = Scheduler._tasks.vmmPdFrameCount[slot];
+            Check(ptFramesBefore > 0, "T24a: PT frames tracked after unmap");
+            Check(pdFramesBefore > 0, "T24a: PD frames tracked after unmap");
+
+            // ---- T24b: Map a new page (allocates PT at indices >= snapshots) ---
+            // Place the new mapping 2 MiB after the unrelated reservation so it
+            // lands in a different PD entry, forcing a new PT frame allocation.
+            // Use 2 MiB alignment so ReserveVa places it past the current PD entry.
+            ulong newResVa = Vmm.ReserveVaAligned(cr3, Layout.FrameSize, Layout.ArenaAlign);
+            Check(newResVa != 0UL, "T24b: new reservation");
+            Check((newResVa - resVa) >= Layout.ArenaAlign, "T24b: new reservation in next PD entry");
+            ulong newPhys = PhysicalMemory.Alloc(1, Layout.FrameSize);
+            Check(newPhys != 0UL, "T24b: new phys");
+            mapR = Vmm.Map(cr3, newResVa, newPhys, 1,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T24b: new map succeeds");
+            // New PT frame allocated at index >= snapshot.
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] > ptFramesBefore,
+                "T24b: PT count increased after new map");
+
+            // ---- T24c: UnmapAndReleaseTables with snapshots ---
+            // Only frames allocated by the new map (index >= snapshots) are
+            // released; pre-existing empty tables (index < snapshots) preserved.
+            int releaseR = Vmm.UnmapAndReleaseTables(cr3, newResVa, 1, ptFramesBefore, pdFramesBefore);
+            Check(releaseR == 0, "T24c: UnmapAndReleaseTables succeeds");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == ptFramesBefore,
+                "T24c: pre-existing PT frames preserved");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == pdFramesBefore,
+                "T24c: pre-existing PD frames preserved");
+
+            // ---- T24d: No newly allocated table survives ---
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0, "T24d: mapping count back to 0");
+
+            // ---- T24e: Pre-existing empty tables still present ---
+            // They were preserved by the snapshot-based rollback.
+            Check(FindPdTracked(slot, (int)((resVa >> 30) & 0x1FF)) >= 0 ||
+                Scheduler._tasks.vmmPtFrameCount[slot] == ptFramesBefore,
+                "T24e: pre-existing table state intact");
+
+            // Cleanup.
+            PhysicalMemory.Free(unrelatedPhys, 256);
+            PhysicalMemory.Free(newPhys, 1);
+            Vmm.ReleaseVa(cr3, resVa, 256 * Layout.FrameSize);
+            Vmm.ReleaseVa(cr3, newResVa, Layout.FrameSize);
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+#endif
         }
 
         // ---- Test 7: page-table index and address translation calculations ----

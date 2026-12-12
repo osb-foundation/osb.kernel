@@ -33,11 +33,13 @@
     <Compile Include="../../Processes/Ipc.Deliver.cs" Link="Processes/Ipc.Deliver.cs" />
     <Compile Include="../../Processes/Ipc.Cleanup.cs" Link="Processes/Ipc.Cleanup.cs" />
     <Compile Include="../../Cpu/Syscalls.Ipc.cs" Link="Cpu/Syscalls.Ipc.cs" />
+    <Compile Include="../../Cpu/Syscalls.Memory.cs" Link="Cpu/Syscalls.Memory.cs" />
     <Compile Include="../../Memory/Layout.cs" Link="Memory/Layout.cs" />
     <Compile Include="../../Memory/PhysicalMemory.cs" Link="Memory/PhysicalMemory.cs" />
     <Compile Include="../../Memory/Vmm.cs" Link="Memory/Vmm.cs" />
     <Compile Include="../../Sync/SpinLock.cs" Link="Sync/SpinLock.cs" />
     <Compile Include="../../Processes/Scheduler.cs" Link="Processes/Scheduler.cs" />
+    <Compile Include="../../Processes/Scheduler.Memory.cs" Link="Processes/Scheduler.Memory.cs" />
     <Compile Include="../../Processes/AddressSpace.cs" Link="Processes/AddressSpace.cs" />
     <Compile Include="../../Cpu/Gdt.cs" Link="Cpu/Gdt.cs" />
     <Compile Include="Program.cs" />

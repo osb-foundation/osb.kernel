@@ -32,20 +32,20 @@ namespace Osb.Kernel.Memory
         private const ulong PteUser = 0x04UL;
 
         // Page-table index extraction for a virtual address.
-        private const int PdptShift = 30;
-        private const int PdShift = 21;
-        private const int PtShift = 12;
+        internal const int PdptShift = 30;
+        internal const int PdShift = 21;
+        internal const int PtShift = 12;
 
-        private const int Pml4IndexMask = 0x1FF;
-        private const int PdptIndexMask = 0x1FF;
-        private const int PdIndexMask = 0x1FF;
-        private const int PtIndexMask = 0x1FF;
+        internal const int Pml4IndexMask = 0x1FF;
+        internal const int PdptIndexMask = 0x1FF;
+        internal const int PdIndexMask = 0x1FF;
+        internal const int PtIndexMask = 0x1FF;
 
         // VMM capacity limits (match Scheduler.TaskTable fixed arrays).
-        private const int MaxMappings = Scheduler.MaxMappings;   // 128
-        private const int MaxReservations = Scheduler.MaxReservations; // 32
-        private const int MaxPdFrames = Scheduler.MaxPdFrames;   // 2
-        private const int MaxPtFrames = Scheduler.MaxPtFrames;   // 2
+        internal const int MaxMappings = Scheduler.MaxMappings;   // 4096
+        internal const int MaxReservations = Scheduler.MaxReservations; // 32
+        internal const int MaxPdFrames = Scheduler.MaxPdFrames;   // 2
+        internal const int MaxPtFrames = Scheduler.MaxPtFrames;   // 8
 
         // ---- Slot lookup by CR3 ----
         //
@@ -75,12 +75,12 @@ namespace Osb.Kernel.Memory
 
         // ---- Reservation accessors ----
 
-        private static ulong ReserveBase(int slot, int index)
+        internal static ulong ReserveBase(int slot, int index)
         {
             return Scheduler._tasks.vmmReserveBase[slot * MaxReservations + index];
         }
 
-        private static ulong ReserveSize(int slot, int index)
+        internal static ulong ReserveSize(int slot, int index)
         {
             return Scheduler._tasks.vmmReserveSize[slot * MaxReservations + index];
         }
@@ -94,17 +94,17 @@ namespace Osb.Kernel.Memory
 
         // ---- Mapping accessors ----
 
-        private static ulong MapVa(int slot, int index)
+        internal static ulong MapVa(int slot, int index)
         {
             return Scheduler._tasks.vmmMapVa[slot * MaxMappings + index];
         }
 
-        private static ulong MapPhys(int slot, int index)
+        internal static ulong MapPhys(int slot, int index)
         {
             return Scheduler._tasks.vmmMapPhys[slot * MaxMappings + index];
         }
 
-        private static byte MapProt(int slot, int index)
+        internal static byte MapProt(int slot, int index)
         {
             return Scheduler._tasks.vmmMapProt[slot * MaxMappings + index];
         }
@@ -119,7 +119,7 @@ namespace Osb.Kernel.Memory
 
         // ---- PD / PT frame accessors ----
 
-        private static ulong PdFramePhys(int slot, int index)
+        internal static ulong PdFramePhys(int slot, int index)
         {
             return Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + index];
         }
@@ -136,7 +136,7 @@ namespace Osb.Kernel.Memory
             Scheduler._tasks.vmmPdPtIndex[baseIdx] = pdptIndex;
         }
 
-        private static ulong PtFramePhys(int slot, int index)
+        internal static ulong PtFramePhys(int slot, int index)
         {
             return Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + index];
         }
@@ -146,7 +146,7 @@ namespace Osb.Kernel.Memory
             return Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + index];
         }
 
-        private static ulong PtFrameParentPd(int slot, int index)
+        internal static ulong PtFrameParentPd(int slot, int index)
         {
             return Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + index];
         }
@@ -222,6 +222,82 @@ namespace Osb.Kernel.Memory
             return baseVa;
         }
 
+        public static ulong ReserveVaAligned(ulong cr3, ulong size, ulong align)
+        {
+#if TEST_HOST
+            if (_failReserveVaAligned) { _failReserveVaAligned = false; return 0UL; }
+#endif
+            if (size == 0) return 0UL;
+            if (size % Layout.FrameSize != 0) return 0UL;
+            if (align == 0 || align % Layout.FrameSize != 0) return 0UL;
+            // AlignUp uses a bit-mask and requires a power-of-two alignment.
+            if ((align & (align - 1)) != 0) return 0UL;
+            if (size > Layout.DynamicUserLimit - Layout.DynamicUserBase) return 0UL;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return 0UL;
+            if (Scheduler._tasks.vmmReserveCount[slot] >= MaxReservations) return 0UL;
+
+            ulong lo = Layout.DynamicUserBase;
+            ulong hi = Layout.DynamicUserLimit;
+            ulong guard = Layout.DynamicUserMinGuard;
+
+            // Case E: no reservations → allocate at lo, aligned up.
+            if (Scheduler._tasks.vmmReserveCount[slot] == 0)
+            {
+                ulong baseVa = AlignUp(lo, align);
+                ulong end = baseVa + size;
+                if (end > hi) return 0UL;
+                if ((baseVa >> 30) != ((end - 1) >> 30)) return 0UL; // PDPT boundary
+                return AllocateReservation(slot, 0, baseVa, size);
+            }
+
+            // Case B: before first reservation.
+            ulong firstBase = ReserveBase(slot, 0);
+            if (firstBase > lo && firstBase - lo >= size + guard)
+            {
+                ulong baseVa = AlignUp(lo, align);
+                ulong end = baseVa + size;
+                if (end + guard <= firstBase)
+                {
+                    if ((baseVa >> 30) != ((end - 1) >> 30)) return 0UL;
+                    return AllocateReservation(slot, 0, baseVa, size);
+                }
+            }
+
+            // Case C: between reservations.
+            int count = Scheduler._tasks.vmmReserveCount[slot];
+            for (int i = 0; i < count - 1; i++)
+            {
+                ulong curEnd = ReserveBase(slot, i) + ReserveSize(slot, i);
+                ulong nextBase = ReserveBase(slot, i + 1);
+                ulong candStart = AlignUp(curEnd + guard, align);
+                if (candStart > nextBase) continue;
+                ulong candEnd = candStart + size;
+                if (candEnd > nextBase - guard) continue;
+                if ((candStart >> 30) != ((candEnd - 1) >> 30)) continue; // PDPT boundary
+                return AllocateReservation(slot, i + 1, candStart, size);
+            }
+
+            // Case D: after last reservation.
+            ulong lastEnd = ReserveBase(slot, count - 1) + ReserveSize(slot, count - 1);
+            if (lastEnd == hi) return 0UL;
+            ulong candStartD = AlignUp(lastEnd + guard, align);
+            ulong candEndD = candStartD + size;
+            if (candEndD <= hi)
+            {
+                if ((candStartD >> 30) != ((candEndD - 1) >> 30)) return 0UL;
+                return AllocateReservation(slot, count, candStartD, size);
+            }
+
+            return 0UL;
+        }
+
+        private static ulong AlignUp(ulong value, ulong align)
+        {
+            return (value + align - 1) & ~(align - 1);
+        }
+
         public static int ReleaseVa(ulong cr3, ulong va, ulong size)
         {
             if (size == 0) return -1;
@@ -264,9 +340,7 @@ namespace Osb.Kernel.Memory
             return 0;
         }
 
-        // ---- Mapping management ----
-
-        public static int Map(ulong cr3, ulong va, ulong phys, int frames, byte prot)
+        public static int Map(ulong cr3, ulong va, ulong phys, int frames, byte prot, bool isArena = false)
         {
             if (frames <= 0) return -1;
             if (va % Layout.FrameSize != 0) return -1;
@@ -275,6 +349,80 @@ namespace Osb.Kernel.Memory
 
             int slot = FindSlotByCr3(cr3);
             if (slot < 0) return -1;
+
+#if TEST_HOST
+            if (_failMap) { _failMap = false; return -1; }
+#endif
+
+            // MM.3 dedicated arena capacity enforcement.
+            // When the arena pool is reserved for this slot, unrelated dynamic
+            // mappings may only consume the unreserved remainder; arena mappings
+            // consume from the dedicated pool. Before the arena exists, all
+            // capacity is unreserved and behaves as MM.2.
+            if (isArena)
+            {
+                const int FramesPerArenaSegment = (int)(Layout.ArenaAlign / Layout.FrameSize); // 512
+                if (Scheduler._tasks.vmmArenaReserved[slot] != 0)
+                {
+                    // Subsequent segment: enforce the complete sequential
+                    // arena mapping contract.
+                    ulong arenaBase = Scheduler._tasks.vmmArenaBaseVa[slot];
+                    if (arenaBase == 0UL) return -1;
+                    // The mapping must start at the next contiguous segment:
+                    // arenaBase + arenaMapCount * FrameSize.
+                    ulong expectedVa = arenaBase + (ulong)Scheduler._tasks.vmmArenaMapCount[slot] * Layout.FrameSize;
+                    if (va != expectedVa) return -1;
+                    // Exactly one segment (512 frames) per call.
+                    if (frames != FramesPerArenaSegment) return -1;
+                    // The range must lie entirely within the 16 MiB arena.
+                    if (va < arenaBase || va + (ulong)frames * Layout.FrameSize > arenaBase + Layout.ArenaSize) return -1;
+                }
+                else
+                {
+                    // First arena mapping: enforce the complete contract.
+                    // Exactly one segment (512 frames).
+                    if (frames != FramesPerArenaSegment) return -1;
+                    // The mapping must begin exactly at the arena reservation base.
+                    int resCount = Scheduler._tasks.vmmReserveCount[slot];
+                    bool foundArenaReservation = false;
+                    for (int i = 0; i < resCount; i++)
+                    {
+                        ulong rb = ReserveBase(slot, i);
+                        ulong rs = ReserveSize(slot, i);
+                        if (rs == Layout.ArenaSize && rb == va)
+                        {
+                            foundArenaReservation = true;
+                            break;
+                        }
+                    }
+                    if (!foundArenaReservation) return -1;
+                    // Reservation base must be ArenaAlign-aligned.
+                    if (va % Layout.ArenaAlign != 0) return -1;
+                    // The complete 2 MiB segment lies inside the reservation.
+                    if (va + (ulong)frames * Layout.FrameSize > va + Layout.ArenaSize) return -1;
+                }
+                // Arena mappings consume the dedicated pool: 4096 mappings,
+                // up to 8 PT frames, up to 2 PD frames across the whole arena.
+                if (Scheduler._tasks.vmmArenaMapCount[slot] + frames > Scheduler.ArenaReservedMappings) return -1;
+            }
+            else
+            {
+                // Unrelated dynamic mappings: capacity left after reserving the
+                // dedicated arena pool (if present).
+                int dedicatedMaps = Scheduler._tasks.vmmArenaReserved[slot] != 0 ? Scheduler.ArenaReservedMappings : 0;
+                int dedicatedPt = Scheduler._tasks.vmmArenaReserved[slot] != 0 ? Scheduler.ArenaReservedPtFrames : 0;
+                int dedicatedPd = Scheduler._tasks.vmmArenaReserved[slot] != 0 ? Scheduler.ArenaReservedPdFrames : 0;
+
+                int unrelatedMaps = Scheduler._tasks.vmmMapCount[slot] - Scheduler._tasks.vmmArenaMapCount[slot];
+                if (unrelatedMaps + frames > MaxMappings - dedicatedMaps) return -1;
+
+                int unrelatedPt = Scheduler._tasks.vmmPtFrameCount[slot] - Scheduler._tasks.vmmArenaPtFrameCount[slot];
+                // Conservative: an unrelated Map may need at least 1 PT frame.
+                if (unrelatedPt + 1 > MaxPtFrames - dedicatedPt) return -1;
+
+                int unrelatedPd = Scheduler._tasks.vmmPdFrameCount[slot] - Scheduler._tasks.vmmArenaPdFrameCount[slot];
+                if (unrelatedPd + 1 > MaxPdFrames - dedicatedPd) return -1;
+            }
 
             // Overflow-safe virtual range arithmetic.
             ulong vaEnd = va + (ulong)frames * Layout.FrameSize;
@@ -430,7 +578,13 @@ namespace Osb.Kernel.Memory
                     Scheduler._tasks.vmmPdFrames[tIdx] = pdFrame;
                     Scheduler._tasks.vmmPdPtIndex[tIdx] = (byte)pdptIndex;
                     Scheduler._tasks.vmmPdFrameCount[slot]++;
+#if TEST_HOST
+                    Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] = 1;
+#endif
                 }
+
+                // Within-slot tracking index of the PD frame that owns this page's PD entry.
+                int pdTrackedIdx = pdSlotIdx >= 0 ? pdSlotIdx : Scheduler._tasks.vmmPdFrameCount[slot] - 1;
 
                 // Resolve (or register) the PT frame for this page. PT identity
                 // includes the parent PD frame.
@@ -451,6 +605,9 @@ namespace Osb.Kernel.Memory
                     ulong* P = (ulong*)pd;
                     P[pdIndex] = ptFrame | 0x7UL;
 #endif
+#if TEST_HOST
+                    Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + pdTrackedIdx) * 512 + pdIndex] = 1;
+#endif
                     int tIdx = slot * MaxPtFrames + Scheduler._tasks.vmmPtFrameCount[slot];
                     Scheduler._tasks.vmmPtFrames[tIdx] = ptFrame;
                     Scheduler._tasks.vmmPtPdIndex[tIdx] = (ushort)pdIndex;
@@ -465,6 +622,22 @@ namespace Osb.Kernel.Memory
                 int mi = Scheduler._tasks.vmmMapCount[slot];
                 SetMap(slot, mi, pageVa, pagePhys, prot);
                 Scheduler._tasks.vmmMapCount[slot]++;
+            }
+
+            // MM.3: record arena consumption of the dedicated pool.
+            if (isArena)
+            {
+                Scheduler._tasks.vmmArenaMapCount[slot] += frames;
+                Scheduler._tasks.vmmArenaPtFrameCount[slot] += Scheduler._tasks.vmmPtFrameCount[slot] - ptFramesBefore;
+                Scheduler._tasks.vmmArenaPdFrameCount[slot] += Scheduler._tasks.vmmPdFrameCount[slot] - pdFramesBefore;
+                // Record the arena base VA on first commit (first segment VA ==
+                // arena base VA). Preserved across subsequent-segment rollbacks;
+                // reset only on first-call rollback.
+                if (Scheduler._tasks.vmmArenaReserved[slot] == 0)
+                {
+                    Scheduler._tasks.vmmArenaBaseVa[slot] = va;
+                }
+                Scheduler._tasks.vmmArenaReserved[slot] = 1;
             }
 
             return 0;
@@ -579,7 +752,7 @@ namespace Osb.Kernel.Memory
         }
 
         // Find a tracked PD frame serving the given PDPT slot (64..127).
-        private static int FindPdFrame(int slot, int pdptIndex)
+        internal static int FindPdFrame(int slot, int pdptIndex)
         {
             int count = Scheduler._tasks.vmmPdFrameCount[slot];
             for (int b = 0; b < count; b++)
@@ -590,7 +763,7 @@ namespace Osb.Kernel.Memory
         // Find a tracked PT frame serving the given (PD entry, parent PD) pair.
         // PT identity includes the parent PD because the same PD index exists
         // in multiple PD frames across PDPT regions.
-        private static int FindPtFrame(int slot, int pdIndex, ulong parentPd)
+        internal static int FindPtFrame(int slot, int pdIndex, ulong parentPd)
         {
             int count = Scheduler._tasks.vmmPtFrameCount[slot];
             for (int b = 0; b < count; b++)
@@ -702,6 +875,301 @@ namespace Osb.Kernel.Memory
             return 0;
         }
 
+        // Unmap [va, va + frames) and release any page-table frames (PT then PD)
+        // that are no longer referenced by any remaining mapping. Parent entries
+        // are cleared before frames are freed (child-before-parent), so no stale
+        // present entry survives a rollback. Does NOT free caller-owned data
+        // frames. Returns 0 on success, -1 if any requested page is not mapped.
+        //
+        // `ptFramesBefore` / `pdFramesBefore` are snapshot values captured before
+        // the current mapping transaction. Only PT/PD frames at index >= those
+        // values (i.e. allocated by the current transaction) are candidates for
+        // release. Pre-existing empty PT/PD structures (index < the snapshot)
+        // are preserved, so a failed transaction rolls back exactly and never
+        // reclaims unrelated page-table metadata. Pass 0, 0 to release all
+        // unreferenced tables (non-transactional cache reclamation).
+        public static int UnmapAndReleaseTables(ulong cr3, ulong va, int frames, int ptFramesBefore, int pdFramesBefore)
+        {
+            if (frames <= 0) return -1;
+            if (va % Layout.FrameSize != 0) return -1;
+
+            int slot = FindSlotByCr3(cr3);
+            if (slot < 0) return -1;
+
+            // All-or-nothing: every requested page must be mapped.
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                if (SlotMapIndexByVa(slot, pageVa) < 0) return -1;
+            }
+
+            bool cr3Active = IsCr3Active(cr3);
+            // Phase 1: clear PTEs and remove mapping records (same as Unmap).
+            for (int i = 0; i < frames; i++)
+            {
+                ulong pageVa = va + (ulong)i * Layout.FrameSize;
+                int idx = SlotMapIndexByVa(slot, pageVa);
+                if (idx < 0) return -1;
+                ClearPte(slot, pageVa);
+                if (cr3Active) NativeMethods.osb_invlpg(pageVa);
+                int last = Scheduler._tasks.vmmMapCount[slot] - 1;
+                if (idx != last)
+                {
+                    SetMap(slot, idx, MapVa(slot, last), MapPhys(slot, last), MapProt(slot, last));
+                }
+                Scheduler._tasks.vmmMapCount[slot]--;
+            }
+
+            // Phase 2: release PT frames no longer referenced by any mapping.
+            // Only frames allocated by the current transaction (index >=
+            // ptFramesBefore) are candidates. Pre-existing empty PT structures
+            // are preserved. Clear the parent PD[pdIndex] entry before freeing
+            // the PT frame (child-before-parent).
+            int ptCount = Scheduler._tasks.vmmPtFrameCount[slot];
+            int ptWrite = ptFramesBefore < 0 ? 0 : ptFramesBefore;
+            for (int b = (ptFramesBefore < 0 ? 0 : ptFramesBefore); b < ptCount; b++)
+            {
+                ulong ptFrame = PtFramePhys(slot, b);
+                int pdIndex = PtFramePdIndex(slot, b);
+                ulong parentPd = PtFrameParentPd(slot, b);
+                bool stillNeeded = false;
+                int mapCount = Scheduler._tasks.vmmMapCount[slot];
+                for (int m = 0; m < mapCount; m++)
+                {
+                    ulong mv = MapVa(slot, m);
+                    int mPdptIndex = (int)((mv >> PdptShift) & PdptIndexMask);
+                    int mPdIndex = (int)((mv >> PdShift) & PdIndexMask);
+                    int mPdFrameIdx = FindPdFrame(slot, mPdptIndex);
+                    if (mPdFrameIdx < 0) continue;
+                    if (PdFramePhys(slot, mPdFrameIdx) != parentPd) continue;
+                    if (mPdIndex != pdIndex) continue;
+                    stillNeeded = true;
+                    break;
+                }
+                if (stillNeeded)
+                {
+                    Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + ptWrite] = ptFrame;
+                    Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + ptWrite] = (ushort)pdIndex;
+                    Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + ptWrite] = parentPd;
+                    // Parent PD entry remains present — PT frame is kept, only its
+                    // tracking slot moved. No vmmPdPresent update needed.
+                    ptWrite++;
+                }
+                else
+                {
+                    // Find the parent PD tracking index to clear its PD[pdIndex] entry.
+                    int parentPdIdx = -1;
+                    for (int d = 0; d < Scheduler._tasks.vmmPdFrameCount[slot]; d++)
+                    {
+                        if (PdFramePhys(slot, d) == parentPd) { parentPdIdx = d; break; }
+                    }
+#if !TEST_HOST
+                    if (parentPd != 0)
+                    {
+                        byte* pd = (byte*)parentPd;
+                        ulong* P = (ulong*)pd;
+                        P[pdIndex] = 0UL; // unlink PD->PT
+                    }
+#endif
+#if TEST_HOST
+                    if (parentPdIdx >= 0)
+                        Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + parentPdIdx) * 512 + pdIndex] = 0;
+#endif
+                    PhysicalMemory.Free(ptFrame, 1);
+                }
+            }
+            Scheduler._tasks.vmmPtFrameCount[slot] = ptWrite;
+
+            // Phase 3: release PD frames no longer referenced by any PT frame.
+            // Only frames allocated by the current transaction (index >=
+            // pdFramesBefore) are candidates. Clear the parent PDPT[pdptIndex]
+            // entry before freeing the PD frame (child-before-parent).
+            int pdCount = Scheduler._tasks.vmmPdFrameCount[slot];
+            int pdWrite = (pdFramesBefore < 0 ? 0 : pdFramesBefore);
+            for (int b = (pdFramesBefore < 0 ? 0 : pdFramesBefore); b < pdCount; b++)
+            {
+                ulong pdFrame = PdFramePhys(slot, b);
+                int pdptIndex = PdFramePdptIndex(slot, b);
+                bool stillNeeded = false;
+                int ptCount2 = Scheduler._tasks.vmmPtFrameCount[slot];
+                for (int p = 0; p < ptCount2; p++)
+                {
+                    if (PtFrameParentPd(slot, p) == pdFrame) { stillNeeded = true; break; }
+                }
+                if (stillNeeded)
+                {
+                    Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + pdWrite] = pdFrame;
+                    Scheduler._tasks.vmmPdPtIndex[slot * MaxPdFrames + pdWrite] = (byte)pdptIndex;
+                    // Parent PDPT entry remains present — PD frame is kept, only its
+                    // tracking slot moved. No vmmPdptPresent update needed.
+                    pdWrite++;
+                }
+                else
+                {
+#if !TEST_HOST
+                    ulong pdptFrame = GetPdptFrame(slot);
+                    byte* pdpt = (byte*)pdptFrame;
+                    ulong* D = (ulong*)pdpt;
+                    D[pdptIndex] = 0UL; // unlink PDPT->PD
+#endif
+#if TEST_HOST
+                    Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] = 0;
+#endif
+                    PhysicalMemory.Free(pdFrame, 1);
+                }
+            }
+            Scheduler._tasks.vmmPdFrameCount[slot] = pdWrite;
+
+            return 0;
+        }
+
+        // MM.3: guarantee that the complete dedicated arena pool can be
+        // reserved before the first arena mapping. Reclaims empty retained
+        // PT/PD structures left by prior Unmap calls so they can be
+        // reclassified for the dedicated arena pool, then counts PT/PD frames
+        // actively referenced by mappings. Returns true iff the dedicated
+        // pool (8 PT frames + 2 PD frames) fits alongside active frames.
+        public static bool CanGuaranteeArenaPool(int slot)
+        {
+            if (slot < 0 || slot >= Scheduler.Count) return false;
+            // Reclaim empty retained tables first so they can be reclassified
+            // for the dedicated arena pool.
+            ReclaimEmptyPageTables(slot);
+            // Count PT/PD frames actively referenced by mappings.
+            ulong* activePtList = stackalloc ulong[MaxPtFrames];
+            int activePtCount = 0;
+            ulong* activePdList = stackalloc ulong[MaxPdFrames];
+            int activePdCount = 0;
+            int mapCount = Scheduler._tasks.vmmMapCount[slot];
+            for (int m = 0; m < mapCount; m++)
+            {
+                ulong mv = MapVa(slot, m);
+                int mPdptIndex = (int)((mv >> PdptShift) & PdptIndexMask);
+                int mPdIndex = (int)((mv >> PdShift) & PdIndexMask);
+                int mPdFrameIdx = FindPdFrame(slot, mPdptIndex);
+                if (mPdFrameIdx < 0) continue;
+                ulong mPdFrame = PdFramePhys(slot, mPdFrameIdx);
+                bool pdSeen = false;
+                for (int d = 0; d < activePdCount; d++)
+                    if (activePdList[d] == mPdFrame) { pdSeen = true; break; }
+                if (!pdSeen) { activePdList[activePdCount] = mPdFrame; activePdCount++; }
+                int ptFrameIdx = FindPtFrame(slot, mPdIndex, mPdFrame);
+                if (ptFrameIdx < 0) continue;
+                ulong ptFrame = PtFramePhys(slot, ptFrameIdx);
+                bool ptSeen = false;
+                for (int d = 0; d < activePtCount; d++)
+                    if (activePtList[d] == ptFrame) { ptSeen = true; break; }
+                if (!ptSeen) { activePtList[activePtCount] = ptFrame; activePtCount++; }
+            }
+            // Dedicated pool must fit alongside actively-used frames.
+            if (activePtCount + Scheduler.ArenaReservedPtFrames > MaxPtFrames) return false;
+            if (activePdCount + Scheduler.ArenaReservedPdFrames > MaxPdFrames) return false;
+            return true;
+        }
+
+        // Reclaim empty retained PT/PD page-table structures left behind by
+        // prior Unmap calls. These frames are tracked but no longer referenced
+        // by any mapping; they still consume fixed MaxPtFrames/MaxPdFrames
+        // capacity. Clearing parent entries before freeing (child-before-
+        // parent) so no stale present entry survives. Does NOT free
+        // caller-owned data frames.
+        public static void ReclaimEmptyPageTables(int slot)
+        {
+            if (slot < 0 || slot >= Scheduler.Count) return;
+
+            // Phase 1: reclaim PT frames not referenced by any mapping.
+            int ptCount = Scheduler._tasks.vmmPtFrameCount[slot];
+            int ptWrite = 0;
+            for (int b = 0; b < ptCount; b++)
+            {
+                ulong ptFrame = PtFramePhys(slot, b);
+                int pdIndex = PtFramePdIndex(slot, b);
+                ulong parentPd = PtFrameParentPd(slot, b);
+                bool stillNeeded = false;
+                int mapCount = Scheduler._tasks.vmmMapCount[slot];
+                for (int m = 0; m < mapCount; m++)
+                {
+                    ulong mv = MapVa(slot, m);
+                    int mPdptIndex = (int)((mv >> PdptShift) & PdptIndexMask);
+                    int mPdIndex = (int)((mv >> PdShift) & PdIndexMask);
+                    int mPdFrameIdx = FindPdFrame(slot, mPdptIndex);
+                    if (mPdFrameIdx < 0) continue;
+                    if (PdFramePhys(slot, mPdFrameIdx) != parentPd) continue;
+                    if (mPdIndex != pdIndex) continue;
+                    stillNeeded = true;
+                    break;
+                }
+                if (stillNeeded)
+                {
+                    Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + ptWrite] = ptFrame;
+                    Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + ptWrite] = (ushort)pdIndex;
+                    Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + ptWrite] = parentPd;
+                    // Parent PD entry remains present — PT frame is kept, only its
+                    // tracking slot moved. No vmmPdPresent update needed.
+                    ptWrite++;
+                }
+                else
+                {
+                    int parentPdIdx = -1;
+                    for (int d = 0; d < Scheduler._tasks.vmmPdFrameCount[slot]; d++)
+                    {
+                        if (PdFramePhys(slot, d) == parentPd) { parentPdIdx = d; break; }
+                    }
+#if !TEST_HOST
+                    if (parentPdIdx >= 0)
+                    {
+                        byte* pd = (byte*)PdFramePhys(slot, parentPdIdx);
+                        ulong* P = (ulong*)pd;
+                        P[pdIndex] = 0UL; // unlink PD->PT
+                    }
+#endif
+#if TEST_HOST
+                    if (parentPdIdx >= 0)
+                        Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + parentPdIdx) * 512 + pdIndex] = 0;
+#endif
+                    PhysicalMemory.Free(ptFrame, 1);
+                }
+            }
+            Scheduler._tasks.vmmPtFrameCount[slot] = ptWrite;
+
+            // Phase 2: reclaim PD frames not referenced by any remaining PT frame.
+            int pdCount = Scheduler._tasks.vmmPdFrameCount[slot];
+            int pdWrite = 0;
+            for (int b = 0; b < pdCount; b++)
+            {
+                ulong pdFrame = PdFramePhys(slot, b);
+                int pdptIndex = PdFramePdptIndex(slot, b);
+                bool stillNeeded = false;
+                int ptCount2 = Scheduler._tasks.vmmPtFrameCount[slot];
+                for (int p = 0; p < ptCount2; p++)
+                {
+                    if (PtFrameParentPd(slot, p) == pdFrame) { stillNeeded = true; break; }
+                }
+                if (stillNeeded)
+                {
+                    Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + pdWrite] = pdFrame;
+                    Scheduler._tasks.vmmPdPtIndex[slot * MaxPdFrames + pdWrite] = (byte)pdptIndex;
+                    // Parent PDPT entry remains present — PD frame is kept, only its
+                    // tracking slot moved. No vmmPdptPresent update needed.
+                    pdWrite++;
+                }
+                else
+                {
+#if !TEST_HOST
+                    ulong pdptFrame = GetPdptFrame(slot);
+                    byte* pdpt = (byte*)pdptFrame;
+                    ulong* D = (ulong*)pdpt;
+                    D[pdptIndex] = 0UL; // unlink PDPT->PD
+#endif
+#if TEST_HOST
+                    Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] = 0;
+#endif
+                    PhysicalMemory.Free(pdFrame, 1);
+                }
+            }
+            Scheduler._tasks.vmmPdFrameCount[slot] = pdWrite;
+        }
+
         public static int Protect(ulong cr3, ulong va, int frames, byte prot)
         {
             if (frames <= 0) return -1;
@@ -755,5 +1223,35 @@ namespace Osb.Kernel.Memory
             }
             return 0;
         }
+
+
+    // Clear all dynamic PTEs and mapping metadata for a slot, without the
+    // per-call validation or compaction overhead of Unmap. Used during process
+    // teardown commit phase where preflight already validated all state.
+    // Caller must hold the PMM SpinLock and must not call on an active CR3.
+    public static void ClearAllMappings(ulong cr3)
+    {
+        int slot = FindSlotByCr3(cr3);
+        if (slot < 0) return;
+
+        bool cr3Active = IsCr3Active(cr3);
+        int count = Scheduler._tasks.vmmMapCount[slot];
+        for (int i = count - 1; i >= 0; i--)
+        {
+            ulong pageVa = MapVa(slot, i);
+            ClearPte(slot, pageVa);
+            if (cr3Active) NativeMethods.osb_invlpg(pageVa);
+        }
+        Scheduler._tasks.vmmMapCount[slot] = 0;
+    }
+    #if TEST_HOST
+    // TEST_HOST failure-injection seams for MEMGROW transaction testing.
+    // Each flag is checked once and auto-cleared, so tests can force a
+    // specific operation to fail without affecting subsequent operations.
+    private static bool _failReserveVaAligned;
+    private static bool _failMap;
+    internal static void SetFailReserveVaAligned(bool v) { _failReserveVaAligned = v; }
+    internal static void SetFailMap(bool v) { _failMap = v; }
+    #endif
     }
 }

@@ -32,20 +32,20 @@ namespace Osb.Kernel.Memory
         private const ulong PteUser = 0x04UL;
 
         // Page-table index extraction for a virtual address.
-        private const int PdptShift = 30;
-        private const int PdShift = 21;
-        private const int PtShift = 12;
+        internal const int PdptShift = 30;
+        internal const int PdShift = 21;
+        internal const int PtShift = 12;
 
-        private const int Pml4IndexMask = 0x1FF;
-        private const int PdptIndexMask = 0x1FF;
-        private const int PdIndexMask = 0x1FF;
-        private const int PtIndexMask = 0x1FF;
+        internal const int Pml4IndexMask = 0x1FF;
+        internal const int PdptIndexMask = 0x1FF;
+        internal const int PdIndexMask = 0x1FF;
+        internal const int PtIndexMask = 0x1FF;
 
         // VMM capacity limits (match Scheduler.TaskTable fixed arrays).
-        private const int MaxMappings = Scheduler.MaxMappings;   // 4096
-        private const int MaxReservations = Scheduler.MaxReservations; // 32
-        private const int MaxPdFrames = Scheduler.MaxPdFrames;   // 2
-        private const int MaxPtFrames = Scheduler.MaxPtFrames;   // 8
+        internal const int MaxMappings = Scheduler.MaxMappings;   // 4096
+        internal const int MaxReservations = Scheduler.MaxReservations; // 32
+        internal const int MaxPdFrames = Scheduler.MaxPdFrames;   // 2
+        internal const int MaxPtFrames = Scheduler.MaxPtFrames;   // 8
 
         // ---- Slot lookup by CR3 ----
         //
@@ -119,7 +119,7 @@ namespace Osb.Kernel.Memory
 
         // ---- PD / PT frame accessors ----
 
-        private static ulong PdFramePhys(int slot, int index)
+        internal static ulong PdFramePhys(int slot, int index)
         {
             return Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + index];
         }
@@ -136,7 +136,7 @@ namespace Osb.Kernel.Memory
             Scheduler._tasks.vmmPdPtIndex[baseIdx] = pdptIndex;
         }
 
-        private static ulong PtFramePhys(int slot, int index)
+        internal static ulong PtFramePhys(int slot, int index)
         {
             return Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + index];
         }
@@ -146,7 +146,7 @@ namespace Osb.Kernel.Memory
             return Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + index];
         }
 
-        private static ulong PtFrameParentPd(int slot, int index)
+        internal static ulong PtFrameParentPd(int slot, int index)
         {
             return Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + index];
         }
@@ -230,6 +230,8 @@ namespace Osb.Kernel.Memory
             if (size == 0) return 0UL;
             if (size % Layout.FrameSize != 0) return 0UL;
             if (align == 0 || align % Layout.FrameSize != 0) return 0UL;
+            // AlignUp uses a bit-mask and requires a power-of-two alignment.
+            if ((align & (align - 1)) != 0) return 0UL;
             if (size > Layout.DynamicUserLimit - Layout.DynamicUserBase) return 0UL;
 
             int slot = FindSlotByCr3(cr3);
@@ -750,7 +752,7 @@ namespace Osb.Kernel.Memory
         }
 
         // Find a tracked PD frame serving the given PDPT slot (64..127).
-        private static int FindPdFrame(int slot, int pdptIndex)
+        internal static int FindPdFrame(int slot, int pdptIndex)
         {
             int count = Scheduler._tasks.vmmPdFrameCount[slot];
             for (int b = 0; b < count; b++)
@@ -761,7 +763,7 @@ namespace Osb.Kernel.Memory
         // Find a tracked PT frame serving the given (PD entry, parent PD) pair.
         // PT identity includes the parent PD because the same PD index exists
         // in multiple PD frames across PDPT regions.
-        private static int FindPtFrame(int slot, int pdIndex, ulong parentPd)
+        internal static int FindPtFrame(int slot, int pdIndex, ulong parentPd)
         {
             int count = Scheduler._tasks.vmmPtFrameCount[slot];
             for (int b = 0; b < count; b++)
@@ -949,11 +951,8 @@ namespace Osb.Kernel.Memory
                     Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + ptWrite] = ptFrame;
                     Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + ptWrite] = (ushort)pdIndex;
                     Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + ptWrite] = parentPd;
-#if TEST_HOST
-                    Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + ptWrite) * 512 + pdIndex] =
-                        Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + b) * 512 + pdIndex];
-                    Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + b) * 512 + pdIndex] = 0;
-#endif
+                    // Parent PD entry remains present — PT frame is kept, only its
+                    // tracking slot moved. No vmmPdPresent update needed.
                     ptWrite++;
                 }
                 else
@@ -1001,10 +1000,8 @@ namespace Osb.Kernel.Memory
                 {
                     Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + pdWrite] = pdFrame;
                     Scheduler._tasks.vmmPdPtIndex[slot * MaxPdFrames + pdWrite] = (byte)pdptIndex;
-#if TEST_HOST
-                    Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] =
-                        Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex];
-#endif
+                    // Parent PDPT entry remains present — PD frame is kept, only its
+                    // tracking slot moved. No vmmPdptPresent update needed.
                     pdWrite++;
                 }
                 else
@@ -1107,11 +1104,8 @@ namespace Osb.Kernel.Memory
                     Scheduler._tasks.vmmPtFrames[slot * MaxPtFrames + ptWrite] = ptFrame;
                     Scheduler._tasks.vmmPtPdIndex[slot * MaxPtFrames + ptWrite] = (ushort)pdIndex;
                     Scheduler._tasks.vmmPtParentPd[slot * MaxPtFrames + ptWrite] = parentPd;
-#if TEST_HOST
-                    Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + ptWrite) * 512 + pdIndex] =
-                        Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + b) * 512 + pdIndex];
-                    Scheduler._tasks.vmmPdPresent[(slot * MaxPdFrames + b) * 512 + pdIndex] = 0;
-#endif
+                    // Parent PD entry remains present — PT frame is kept, only its
+                    // tracking slot moved. No vmmPdPresent update needed.
                     ptWrite++;
                 }
                 else
@@ -1155,10 +1149,8 @@ namespace Osb.Kernel.Memory
                 {
                     Scheduler._tasks.vmmPdFrames[slot * MaxPdFrames + pdWrite] = pdFrame;
                     Scheduler._tasks.vmmPdPtIndex[slot * MaxPdFrames + pdWrite] = (byte)pdptIndex;
-#if TEST_HOST
-                    Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] =
-                        Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex];
-#endif
+                    // Parent PDPT entry remains present — PD frame is kept, only its
+                    // tracking slot moved. No vmmPdptPresent update needed.
                     pdWrite++;
                 }
                 else

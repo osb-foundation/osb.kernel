@@ -8,6 +8,7 @@ using System;
 using Osb.Kernel.Hardware;
 using Osb.Kernel.Memory;
 using Osb.Kernel.Processes;
+using Osb.Kernel.Cpu;
 using static Osb.Kernel.Memory.Vmm;
 
 namespace Osb.Kernel.Unit
@@ -1052,12 +1053,13 @@ namespace Osb.Kernel.Unit
             return failures == 0 ? 0 : 1;
         }
 
-        // ---- Test 20: MEMGROW recovery regression ---
-        // Verifies that a RegisterRegion failure on a subsequent MEMGROW call
-        // preserves the previous segment and that a later successful MEMGROW
-        // completes correctly. Drives the production transaction steps
-        // (alloc frames, record ownership, map, register region) directly and
-        // inspects actual state, not merely return codes.
+        // ---- Test 20: MEMGROW recovery regression (production path) ---
+        // Drives the production HandleMemGrow transaction through the TEST_HOST
+        // TestMemGrow seam. Verifies:
+        //   - First successful MEMGROW (arena creation + segment mapping)
+        //   - RegisterRegion failure on subsequent MEMGROW (complete rollback)
+        //   - Preservation of the first successful segment
+        //   - Successful MEMGROW after the failure
         private static int TestMemGrowRecoveryRegression()
         {
             int slot = SetupSlot();
@@ -1066,42 +1068,24 @@ namespace Osb.Kernel.Unit
             Scheduler.Current = slot;
 
             // Reset MEMGROW-related state left by prior tests (T19 frees blocks
-            // but does not zero userBlockCount/regionCount). SetupSlot only
-            // resets VMM counts, not ownership/region counts.
+            // but does not zero userBlockCount/regionCount/arena counters).
             Scheduler._tasks.userBlockCount[slot] = 0;
             Scheduler._tasks.regionCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
 
+            // Give the slot an AddressSpace user block and initial page tables.
             ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
             ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
             if (block == 0 || pt == 0) { Check(false, "T20: block+pt"); return 1; }
             Scheduler._tasks.ublock[slot] = block;
             Scheduler._tasks.ptphys[slot] = pt;
 
-            byte regionProt = (byte)(Vmm.ProtReadWrite | Vmm.ProtUser);
-            const int regionKindMemGrow = 6;
-
-            ulong baseline = PhysicalMemory.Used;
-
-            // Method-level variables reused across MEMGROW step scenarios.
-            ulong phys = 0;
-            ulong arenaBase = 0;
-            int segIndex = 0;
-            ulong segVa = 0;
-            int mapResult = 0;
-            bool regResult = false;
-
-            // ---- T20a: First MEMGROW succeeds ---
-            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
-            Check(phys != 0, "T20a: alloc succeeds");
-            Check(Scheduler.AddUserFrames(slot, 512, phys), "T20a: ownership recorded");
-            arenaBase = Vmm.ReserveVaAligned(cr3, Layout.ArenaSize, Layout.ArenaAlign);
-            Check(arenaBase != 0UL, "T20a: arena reservation succeeds");
-            segVa = arenaBase + (ulong)segIndex * Layout.ArenaAlign;
-            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
-            Check(mapResult == 0, "T20a: map succeeds");
-            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
-            Check(regResult, "T20a: register region succeeds");
-
+            // ---- T20a: First MEMGROW succeeds via production transaction ---
+            int rax = Syscalls.TestMemGrow(512);
+            Check(rax == 1, "T20a: first MEMGROW succeeds");
             Check(Scheduler._tasks.userBlockCount[slot] == 1, "T20a: one ownership record");
             Check(Scheduler._tasks.regionCount[slot] == 1, "T20a: one region descriptor");
             Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20a: arena reserved");
@@ -1112,71 +1096,11 @@ namespace Osb.Kernel.Unit
             ulong usedAfterFirst = PhysicalMemory.Used;
 
             // ---- T20b: RegisterRegion failure on subsequent MEMGROW ---
-            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
-            Check(phys != 0, "T20b: alloc succeeds");
-            Check(Scheduler.AddUserFrames(slot, 512, phys), "T20b: ownership recorded");
-
-            // Arena already exists; locate its base VA from reservation metadata.
-            ulong foundArenaBase = 0UL;
-            int resCount = Scheduler._tasks.vmmReserveCount[slot];
-            for (int i = 0; i < resCount; i++)
-            {
-                int idx = slot * Scheduler.MaxReservations + i;
-                if (Scheduler._tasks.vmmReserveSize[idx] == Layout.ArenaSize)
-                { foundArenaBase = Scheduler._tasks.vmmReserveBase[idx]; break; }
-            }
-            Check(foundArenaBase != 0UL, "T20b: arena base found");
-
-            segIndex = 1;
-            segVa = foundArenaBase + (ulong)segIndex * Layout.ArenaAlign;
-
-            // Capture pre-second-MEMGROW state for rollback verification.
-            int ptFramesBefore = Scheduler._tasks.vmmPtFrameCount[slot];
-            int pdFramesBefore = Scheduler._tasks.vmmPdFrameCount[slot];
-            int mappingsBefore = Scheduler._tasks.vmmMapCount[slot];
-            int arenaMapCountBefore = Scheduler._tasks.vmmArenaMapCount[slot];
-            int arenaPtFrameCountBefore = Scheduler._tasks.vmmArenaPtFrameCount[slot];
-            int arenaPdFrameCountBefore = Scheduler._tasks.vmmArenaPdFrameCount[slot];
-            ulong usedBeforeSecond = PhysicalMemory.Used;
-
-            // Inject RegisterRegion failure.
             Scheduler.SetFailRegisterRegion(true);
-            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
-            Check(mapResult == 0, "T20b: map succeeds");
-            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
-            Check(!regResult, "T20b: register region returns false on injected failure");
-
-            // Undo Map: clear PTEs and mapping records.
-            int unmapResult = Vmm.Unmap(cr3, segVa, 512);
-            Check(unmapResult == 0, "T20b: unmap succeeds");
-
-            // Free PT/PD frames allocated by Map in this call.
-            for (int b = ptFramesBefore; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
-            {
-                int idx = slot * Scheduler.MaxPtFrames + b;
-                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[idx], 1);
-            }
-            Scheduler._tasks.vmmPtFrameCount[slot] = ptFramesBefore;
-
-            for (int b = pdFramesBefore; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
-            {
-                int idx = slot * Scheduler.MaxPdFrames + b;
-                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[idx], 1);
-            }
-            Scheduler._tasks.vmmPdFrameCount[slot] = pdFramesBefore;
-
-            // Restore mapping and dedicated arena accounting counters.
-            Scheduler._tasks.vmmMapCount[slot] = mappingsBefore;
-            Scheduler._tasks.vmmArenaMapCount[slot] = arenaMapCountBefore;
-            Scheduler._tasks.vmmArenaPtFrameCount[slot] = arenaPtFrameCountBefore;
-            Scheduler._tasks.vmmArenaPdFrameCount[slot] = arenaPdFrameCountBefore;
-            // Arena reservation persists (first call created it; subsequent call failure preserves it).
+            rax = Syscalls.TestMemGrow(512);
+            Check(rax < 0, "T20b: second MEMGROW returns negative error code");
             Check(Scheduler._tasks.vmmArenaReserved[slot] == 1, "T20b: arena reserved flag still set");
-
-            Scheduler.RemoveLastUserFrames(slot);
-            PhysicalMemory.Free(phys, 512);
-
-            // First segment must be completely intact.
+            // First segment intact after rollback
             Check(Scheduler._tasks.userBlockCount[slot] == 1, "T20b: first ownership intact");
             Check(Scheduler._tasks.regionCount[slot] == 1, "T20b: first region intact");
             Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20b: arena still reserved");
@@ -1184,20 +1108,11 @@ namespace Osb.Kernel.Unit
             Check(Scheduler._tasks.vmmArenaMapCount[slot] == 512, "T20b: arena map count intact");
             Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 1, "T20b: arena PT count intact");
             Check(PhysicalMemory.Used == usedAfterFirst, "T20b: PMM Used unchanged after rollback");
+            Scheduler.SetFailRegisterRegion(false);
 
             // ---- T20c: Successful MEMGROW after failure ---
-            phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
-            Check(phys != 0, "T20c: alloc succeeds after failure");
-            Check(Scheduler.AddUserFrames(slot, 512, phys), "T20c: ownership recorded");
-
-            segIndex = 1;
-            segVa = foundArenaBase + (ulong)segIndex * Layout.ArenaAlign;
-            mapResult = Vmm.Map(cr3, segVa, phys, 512, regionProt, isArena: true);
-            Check(mapResult == 0, "T20c: map succeeds");
-            regResult = Scheduler.RegisterRegion(slot, segVa, segVa + Layout.ArenaAlign, phys, 512, regionProt, regionKindMemGrow);
-            Check(regResult, "T20c: register region succeeds");
-
-            Check(segVa != arenaBase + (ulong)0 * Layout.ArenaAlign, "T20c: second base VA differs from first");
+            rax = Syscalls.TestMemGrow(512);
+            Check(rax == 1, "T20c: MEMGROW after failure succeeds");
             Check(Scheduler._tasks.userBlockCount[slot] == 2, "T20c: two ownership records");
             Check(Scheduler._tasks.regionCount[slot] == 2, "T20c: two region descriptors");
             Check(Scheduler._tasks.vmmReserveCount[slot] == 1, "T20c: arena still one reservation");

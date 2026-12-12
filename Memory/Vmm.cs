@@ -75,12 +75,12 @@ namespace Osb.Kernel.Memory
 
         // ---- Reservation accessors ----
 
-        private static ulong ReserveBase(int slot, int index)
+        internal static ulong ReserveBase(int slot, int index)
         {
             return Scheduler._tasks.vmmReserveBase[slot * MaxReservations + index];
         }
 
-        private static ulong ReserveSize(int slot, int index)
+        internal static ulong ReserveSize(int slot, int index)
         {
             return Scheduler._tasks.vmmReserveSize[slot * MaxReservations + index];
         }

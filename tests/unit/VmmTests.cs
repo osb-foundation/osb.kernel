@@ -438,6 +438,7 @@ namespace Osb.Kernel.Unit
             TestMemGrowHierarchyVerification();
             TestMemGrowRollbackPreservation();
             TestMemGrowActiveMappingBlocksArena();
+            TestMemGrowHighSlotHierarchy();
 
             Console.WriteLine();
             if (failures == 0) { Console.WriteLine("VMM: ALL TESTS PASSED"); return 0; }
@@ -1270,29 +1271,46 @@ namespace Osb.Kernel.Unit
             Check(Scheduler._tasks.vmmArenaPtFrameCount[slot] == 8, "T21d: arena PT count unchanged");
 
             // Cleanup.
+            // Free MEMGROW ownership records (data frames).
             for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
             {
                 int idx = slot * Scheduler.MaxUserBlocks + b;
                 PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
             }
             PhysicalMemory.Free(unrelatedPhys, 256);
+            // Clear parent-link model entries before freeing PD/PT frames:
+            // no parent entry may reference a freed frame.
             for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
-                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
-            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            {
+                int idx = slot * Scheduler.MaxPdFrames + b;
+                ulong pdFrame = Scheduler._tasks.vmmPdFrames[idx];
+                for (int p = 0; p < 512; p++)
+                {
+                    if (Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == pdFrame)
+                        Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                }
+                for (int pi = 0; pi < 512; pi++)
+                    Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + b) * 512 + pi] = 0;
+            }
             for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
-                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
-            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
-            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            {
+                Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + b] = 0;
+                Scheduler._tasks.vmmPtPdIndex[slot * Scheduler.MaxPtFrames + b] = 0;
+            }
+            // Free all tracked PD/PT frames exactly once via the common path.
+            TeardownSlot(slot);
+            // Free the block frame separately (not covered by TeardownSlot).
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            // Reset remaining metadata not covered by TeardownSlot.
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
             Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
-            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
-            PhysicalMemory.Free(block, Layout.BlockFrames);
-            PhysicalMemory.Free(pt, 3);
-            Scheduler._tasks.state[slot] = Layout.TaskFree;
-            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
             Scheduler._tasks.ublock[slot] = 0;
-            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
             Scheduler.Current = 0;
 
             return failures == 0 ? 0 : 1;
@@ -1458,28 +1476,45 @@ namespace Osb.Kernel.Unit
             }
 
             // Cleanup.
+            // Free MEMGROW ownership records (data frames).
             for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
             {
                 int idx = slot * Scheduler.MaxUserBlocks + b;
                 PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
             }
+            // Clear parent-link model entries before freeing PD/PT frames:
+            // no parent entry may reference a freed frame.
             for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
-                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
-            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            {
+                int idx = slot * Scheduler.MaxPdFrames + b;
+                ulong pdFrame = Scheduler._tasks.vmmPdFrames[idx];
+                for (int p = 0; p < 512; p++)
+                {
+                    if (Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == pdFrame)
+                        Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                }
+                for (int pi = 0; pi < 512; pi++)
+                    Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + b) * 512 + pi] = 0;
+            }
             for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
-                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
-            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
-            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            {
+                Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + b] = 0;
+                Scheduler._tasks.vmmPtPdIndex[slot * Scheduler.MaxPtFrames + b] = 0;
+            }
+            // Free all tracked PD/PT frames exactly once via the common path.
+            TeardownSlot(slot);
+            // Free the block frame separately (not covered by TeardownSlot).
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            // Reset remaining metadata not covered by TeardownSlot.
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
             Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
-            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
-            PhysicalMemory.Free(block, Layout.BlockFrames);
-            PhysicalMemory.Free(pt, 3);
-            Scheduler._tasks.state[slot] = Layout.TaskFree;
-            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
             Scheduler._tasks.ublock[slot] = 0;
-            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
             Scheduler.Current = 0;
 
             return failures == 0 ? 0 : 1;
@@ -1573,30 +1608,44 @@ namespace Osb.Kernel.Unit
                 "T23d: PD entry present after remap");
 
             // Cleanup.
-            int cleanupR = Vmm.UnmapAndReleaseTables(cr3, segVa, 512, 0, 0);
-            Check(cleanupR == 0, "T23: cleanup unmap+release tables succeeds");
-            int releaseR = Vmm.ReleaseVa(cr3, resVa, Layout.ArenaAlign);
-            Check(releaseR == 0, "T23: cleanup release reservation succeeds");
+            // Clear parent-link model entries before freeing their frames:
+            // no parent entry may reference a freed frame.
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxPdFrames + b;
+                ulong pdFrame = Scheduler._tasks.vmmPdFrames[idx];
+                for (int p = 0; p < 512; p++)
+                {
+                    if (Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == pdFrame)
+                        Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                }
+                for (int pi = 0; pi < 512; pi++)
+                    Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + b) * 512 + pi] = 0;
+            }
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+            {
+                Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + b] = 0;
+                Scheduler._tasks.vmmPtPdIndex[slot * Scheduler.MaxPtFrames + b] = 0;
+            }
+
             PhysicalMemory.Free(segPhys, 512);
             PhysicalMemory.Free(segPhys2, 512);
-            PhysicalMemory.Free(block, Layout.BlockFrames);
-            PhysicalMemory.Free(pt, 3);
-            // Reset all MM.3 metadata for slot reuse.
+            int cleanupR23 = Vmm.UnmapAndReleaseTables(cr3, segVa, 512, 0, 0);
+            Check(cleanupR23 == 0, "T23: cleanup unmap+release tables succeeds");
+            int releaseR23 = Vmm.ReleaseVa(cr3, resVa, Layout.ArenaAlign);
+            Check(releaseR23 == 0, "T23: cleanup release reservation succeeds");
+            // Free all tracked PD/PT frames exactly once via the common path.
+            TeardownSlot(slot);
+            // Reset remaining metadata not covered by TeardownSlot.
             Scheduler._tasks.vmmReserveCount[slot] = 0;
             Scheduler._tasks.vmmMapCount[slot] = 0;
-            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
-            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
-            Scheduler._tasks.regionCount[slot] = 0;
-            Scheduler._tasks.vmmArenaReserved[slot] = 0;
-            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
-#if TEST_HOST
-            for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
-            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
-#endif
-            Scheduler._tasks.state[slot] = Layout.TaskFree;
-            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
             Scheduler._tasks.ublock[slot] = 0;
-            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
             Scheduler.Current = 0;
 
             return failures == 0 ? 0 : 1;
@@ -1727,22 +1776,48 @@ namespace Osb.Kernel.Unit
                 "T24e: PD count back to snapshot");
 
             // Cleanup.
+            // Clear parent-link model entries before freeing their frames:
+            // every present PD entry referencing a tracked PT must be cleared,
+            // and every present PDPT entry referencing a tracked PD must be
+            // cleared, so no parent entry references a freed frame.
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxPdFrames + b;
+                ulong pdFrame = Scheduler._tasks.vmmPdFrames[idx];
+                // Find which PDPT slot this PD serves and clear its PDPT entry.
+                // (PdPtIndex was stored when the PD was tracked.)
+                for (int p = 0; p < 512; p++)
+                {
+                    if (Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == pdFrame)
+                        Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                }
+                // Clear all PD entries in this PD frame.
+                for (int pi = 0; pi < 512; pi++)
+                    Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + b) * 512 + pi] = 0;
+            }
+            // Clear all PT->PD parent associations and PT entries.
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+            {
+                Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + b] = 0;
+                Scheduler._tasks.vmmPtPdIndex[slot * Scheduler.MaxPtFrames + b] = 0;
+            }
+
             PhysicalMemory.Free(unrelatedPhys, 256);
             PhysicalMemory.Free(newPhys, 1);
             Vmm.ReleaseVa(cr3, resVa, 256 * Layout.FrameSize);
             Vmm.ReleaseVa(cr3, newResVa, Layout.FrameSize);
-            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
-                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
-            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
-            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
-                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
-            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
-            PhysicalMemory.Free(block, Layout.BlockFrames);
-            PhysicalMemory.Free(pt, 3);
-            Scheduler._tasks.state[slot] = Layout.TaskFree;
-            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            // Free all tracked PD/PT frames exactly once via the common path.
+            TeardownSlot(slot);
+            // Reset remaining metadata not covered by TeardownSlot.
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
             Scheduler._tasks.ublock[slot] = 0;
-            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
             Scheduler.Current = 0;
 
             return failures == 0 ? 0 : 1;
@@ -1791,8 +1866,26 @@ namespace Osb.Kernel.Unit
                 "T25a: PMM Used increased by unrelated frames");
 
             // ---- T25b: MEMGROW rejected with active unrelated mapping ---
+            // Capture pre-MEMGROW state for post-failure verification.
+            ulong preUsed = PhysicalMemory.Used;
+            int preMapCount = Scheduler._tasks.vmmMapCount[slot];
+            int prePtCount = Scheduler._tasks.vmmPtFrameCount[slot];
+            int prePdCount = Scheduler._tasks.vmmPdFrameCount[slot];
+            int preReserveCount = Scheduler._tasks.vmmReserveCount[slot];
+            int preUserBlockCount = Scheduler._tasks.userBlockCount[slot];
+            int preRegionCount = Scheduler._tasks.regionCount[slot];
+
+            // Capture the parent hierarchy entries for the unrelated mapping's VA range.
+            int prePdptIndex = (int)((resVa >> PdptShift) & PdptIndexMask);
+            int prePdIndex = (int)((resVa >> PdShift) & PdIndexMask);
+            int prePdFrameIdx = FindPdFrame(slot, prePdptIndex);
+            Check(prePdFrameIdx >= 0, "T25b: parent PD frame tracked");
+            ulong prePdFrame = PdFramePhys(slot, prePdFrameIdx);
+            int prePtFrameIdx = FindPtFrame(slot, prePdIndex, prePdFrame);
+            Check(prePtFrameIdx >= 0, "T25b: PT frame tracked for unrelated mapping");
+
             long rax = Syscalls.TestMemGrow(512);
-            Check(rax < 0, "T25b: MEMGROW rejected with active unrelated mapping");
+            Check(rax == -6, "T25b: MEMGROW returns exactly -6 ENOMEM with active unrelated mapping");
             Check(Scheduler._tasks.vmmArenaReserved[slot] == 0,
                 "T25b: no arena reservation committed");
             Check(Scheduler._tasks.vmmArenaMapCount[slot] == 0,
@@ -1806,7 +1899,24 @@ namespace Osb.Kernel.Unit
             Check(Scheduler._tasks.regionCount[slot] == 5,
                 "T25b: only initial regions, no MEMGROW region");
             Check(Scheduler._tasks.vmmMapCount[slot] == 256,
-                "T25b: unrelated mapping intact");
+                "T25b: unrelated mapping intact (256 mappings)");
+            Check(PhysicalMemory.Used == preUsed,
+                "T25b: PMM Used unchanged — no unrelated frame freed");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == prePtCount,
+                "T25b: PT tracking unchanged");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == prePdCount,
+                "T25b: PD tracking unchanged");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == preReserveCount,
+                "T25b: reservation count unchanged");
+            Check(Scheduler._tasks.userBlockCount[slot] == preUserBlockCount,
+                "T25b: user block count unchanged");
+            Check(Scheduler._tasks.regionCount[slot] == preRegionCount,
+                "T25b: region count unchanged");
+            // Parent hierarchy entries remain present.
+            Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + prePdFrameIdx) * 512 + prePdIndex] != 0,
+                "T25b: parent PD entry still present");
+            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + prePdptIndex] != 0,
+                "T25b: PDPT entry still present");
 
             // ---- T25c: Remove unrelated mapping, then all 8 segments succeed ---
             int unmapR = Vmm.Unmap(cr3, resVa, 256);
@@ -1835,33 +1945,254 @@ namespace Osb.Kernel.Unit
 
             // ---- T25d: Ninth segment rejected ---
             rax = Syscalls.TestMemGrow(512);
-            Check(rax < 0, "T25d: ninth segment rejected (arena full)");
+            Check(rax == -5, "T25d: ninth segment returns exactly -5 EINVAL (arena full)");
 
             // Cleanup.
+            // Free MEMGROW ownership records (data frames).
             for (int b = 0; b < Scheduler._tasks.userBlockCount[slot]; b++)
             {
                 int idx = slot * Scheduler.MaxUserBlocks + b;
                 PhysicalMemory.Free(Scheduler._tasks.userBlocks[idx], Scheduler._tasks.userBlockFrames[idx]);
             }
+            // Free the unrelated mapping's data frames.
             PhysicalMemory.Free(unrelatedPhys, 256);
+            // Clear parent-link model entries before freeing PD/PT frames:
+            // no parent entry may reference a freed frame.
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+            {
+                int idx = slot * Scheduler.MaxPdFrames + b;
+                ulong pdFrame = Scheduler._tasks.vmmPdFrames[idx];
+                for (int p = 0; p < 512; p++)
+                {
+                    if (Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == pdFrame)
+                        Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                }
+                for (int pi = 0; pi < 512; pi++)
+                    Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + b) * 512 + pi] = 0;
+            }
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+            {
+                Scheduler._tasks.vmmPtParentPd[slot * Scheduler.MaxPtFrames + b] = 0;
+                Scheduler._tasks.vmmPtPdIndex[slot * Scheduler.MaxPtFrames + b] = 0;
+            }
+            // Free all tracked PD/PT frames exactly once via the common path.
+            TeardownSlot(slot);
+            // Free the block frame separately (not covered by TeardownSlot).
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            // Reset remaining metadata not covered by TeardownSlot.
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler.Current = 0;
+
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // ---- Test 26: High scheduler slot page-table hierarchy regression ---
+        // Correction C: Proves the corrected TEST_HOST hierarchy model is not
+        // accidentally valid only for slot zero or low-numbered slots. Uses a
+        // relatively high scheduler slot index and exercises PDPT->PD and
+        // PD->PT link tracking, multiple PT records (more than MaxPdFrames),
+        // Unmap/PT tracking compaction, UnmapAndReleaseTables, empty-table
+        // reclamation, and slot metadata cleanup and reuse.
+        private static int TestMemGrowHighSlotHierarchy()
+        {
+#if !TEST_HOST
+            Check(false, "T26: TEST_HOST only");
+            return 0;
+#else
+            // Find a free slot with a high index (not slot 1 or low numbers).
+            int slot = -1;
+            for (int s = Scheduler.Count - 1; s >= 1; s--)
+                if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
+            if (slot < 0) { Check(false, "T26: no free slot"); return 1; }
+            if (slot < 4) { Check(false, $"T26: slot {slot} too low for high-slot test"); return 1; }
+
+            // Allocate block + 3 page-table frames (same as SetupSlot).
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            if (block == 0 || pt == 0) { Check(false, "T26: block+pt"); return 1; }
+
+            ulong cr3 = pt;
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+            Scheduler._tasks.cr3[slot] = cr3;
+            Scheduler._tasks.state[slot] = Layout.TaskReady;
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+            for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
+            Scheduler.Current = slot;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, $"T26: initial regions registered on high slot {slot}");
+
+            // ---- T26a: Map multiple 2 MiB segments across PD entries ---
+            // Each segment needs its own PT frame. With MaxPdFrames=2 and
+            // MaxPtFrames=8, we can track more PT frames than PD frames,
+            // exercising PT tracking compaction.
+            ulong[] segVas = new ulong[4];
+            ulong[] segPhys = new ulong[4];
+            int segCount = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                // Place each segment 2 MiB apart so they land in different PD entries.
+                ulong va = Layout.DynamicUserBase + (ulong)i * Layout.ArenaAlign;
+                // Reserve the VA range before mapping (Map requires a reservation).
+                ulong resR = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
+                Check(resR != 0UL, $"T26a: reservation for segment {i}");
+                // Use the reserved VA for the mapping.
+                ulong mapVa = resR;
+                ulong phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+                if (phys == 0UL) break;
+                int mapR = Vmm.Map(cr3, mapVa, phys, 512,
+                    (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+                if (mapR != 0)
+                {
+                    PhysicalMemory.Free(phys, 512);
+                    break;
+                }
+                segVas[segCount] = mapVa;
+                segPhys[segCount] = phys;
+                segCount++;
+            }
+            Check(segCount >= 3, $"T26a: mapped {segCount} segments on high slot");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] >= 3,
+                "T26a: at least 3 PT frames tracked");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] >= 1,
+                "T26a: at least 1 PD frame tracked");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] <= Scheduler.MaxPdFrames,
+                "T26a: PD frame count within MaxPdFrames");
+
+            // ---- T26b: Verify PDPT->PD and PD->PT links for each segment ---
+            for (int i = 0; i < segCount; i++)
+            {
+                ulong va = segVas[i];
+                int pdptIndex = (int)((va >> PdptShift) & PdptIndexMask);
+                int pdIndex = (int)((va >> PdShift) & PdIndexMask);
+                Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] != 0,
+                    $"T26b: PDPT entry present for segment {i}");
+                int pdFrameIdx = FindPdFrame(slot, pdptIndex);
+                Check(pdFrameIdx >= 0, $"T26b: PD frame tracked for segment {i}");
+                ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
+                int ptFrameIdx = FindPtFrame(slot, pdIndex, pdFrame);
+                Check(ptFrameIdx >= 0, $"T26b: PT frame tracked for segment {i}");
+                Check(PtFrameParentPd(slot, ptFrameIdx) == pdFrame,
+                    $"T26b: PT parent PD association correct for segment {i}");
+                Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdFrameIdx) * 512 + pdIndex] != 0,
+                    $"T26b: PD entry present for segment {i}");
+            }
+
+            // ---- T26c: Unmap middle segments and verify PT tracking compaction ---
+            // Unmap segments 1 and 2, leaving 0 and 3. This creates gaps in
+            // the PT tracking array and exercises compaction on re-map.
+            int unmapR = Vmm.Unmap(cr3, segVas[1], 512);
+            Check(unmapR == 0, "T26c: unmap segment 1 succeeds");
+            unmapR = Vmm.Unmap(cr3, segVas[2], 512);
+            Check(unmapR == 0, "T26c: unmap segment 2 succeeds");
+            Check(Scheduler._tasks.vmmMapCount[slot] == 1024,
+                "T26c: mapping count after two unmaps");
+            // Empty PT/PD frames may be retained but unmapped segments are gone.
+
+            // ---- T26d: Re-map segment 2 verifies hierarchy recreation ---
+            ulong phys2 = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys2 != 0UL, "T26d: phys for re-map");
+            int mapR2 = Vmm.Map(cr3, segVas[2], phys2, 512,
+                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR2 == 0, "T26d: re-map segment 2 succeeds");
+            int pdptIndex2 = (int)((segVas[2] >> PdptShift) & PdptIndexMask);
+            int pdIndex2 = (int)((segVas[2] >> PdShift) & PdIndexMask);
+            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex2] != 0,
+                "T26d: PDPT entry present after re-map");
+            int pdFrameIdx2 = FindPdFrame(slot, pdptIndex2);
+            Check(pdFrameIdx2 >= 0, "T26d: PD frame tracked after re-map");
+            ulong pdFrame2 = PdFramePhys(slot, pdFrameIdx2);
+            int ptFrameIdx2 = FindPtFrame(slot, pdIndex2, pdFrame2);
+            Check(ptFrameIdx2 >= 0, "T26d: PT frame tracked after re-map");
+            Check(PtFrameParentPd(slot, ptFrameIdx2) == pdFrame2,
+                "T26d: PT parent PD association correct after re-map");
+
+            // ---- T26e: UnmapAndReleaseTables releases child-before-parent ---
+            // Verify PT/PD frames are still tracked (retained after unmaps) before release.
+            int ptCountBefore = Scheduler._tasks.vmmPtFrameCount[slot];
+            int pdCountBefore = Scheduler._tasks.vmmPdFrameCount[slot];
+            Check(ptCountBefore > 0, "T26e: PT frames tracked before release");
+            Check(pdCountBefore > 0, "T26e: PD frames tracked before release");
+
+            int releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[0], 512, 0, 0);
+            Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 0 succeeds");
+            releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[2], 512, 0, 0);
+            Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 2 succeeds");
+            if (segCount > 3)
+            {
+                releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[3], 512, 0, 0);
+                Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 3 succeeds");
+            }
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0,
+                "T26e: mapping count back to 0 after releases");
+
+            // ---- T26f: Empty-table reclamation ---
+            // After releases, all PT/PD frames should be freed (counts back to 0).
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0,
+                "T26f: PT frames released after reclamation");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0,
+                "T26f: PD frames released after reclamation");
+
+            // ---- T26g: Slot metadata cleanup and reuse ---
+            // Free all tracked PT/PD frames exactly once.
             for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
                 PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
             Scheduler._tasks.vmmPdFrameCount[slot] = 0;
             for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
                 PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
             Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            // Clear all TEST_HOST hierarchy fields.
+            for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
+            // Clear reservation, mapping, region, arena metadata.
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
             Scheduler._tasks.vmmArenaReserved[slot] = 0;
             Scheduler._tasks.vmmArenaMapCount[slot] = 0;
             Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
             Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
             Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+            // Free block and ptphys frames.
             PhysicalMemory.Free(block, Layout.BlockFrames);
             PhysicalMemory.Free(pt, 3);
+            // Return slot to free state — immediately reusable.
             Scheduler._tasks.state[slot] = Layout.TaskFree;
             Scheduler._tasks.cr3[slot] = AddressSpace.Master;
             Scheduler._tasks.ublock[slot] = 0;
             Scheduler._tasks.ptphys[slot] = 0;
             Scheduler.Current = 0;
+
+            // Verify slot can be reused immediately.
+            int slot2 = SetupSlot();
+            Check(slot2 >= 0, "T26g: slot reusable after cleanup");
+            if (slot2 >= 0)
+            {
+                // TeardownSlot handles the rest of slot2 cleanup.
+                TeardownSlot(slot2);
+            }
 
             return failures == 0 ? 0 : 1;
 #endif

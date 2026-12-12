@@ -439,6 +439,11 @@ namespace Osb.Kernel.Unit
             TestMemGrowRollbackPreservation();
             TestMemGrowActiveMappingBlocksArena();
             TestMemGrowHighSlotHierarchy();
+            TestMemGrowHighSlotFailureBlockOkPtFail();
+            TestMemGrowHighSlotFailureBlockFail();
+            TestMemGrowHighSlotFailureSegPhysFail();
+            TestMemGrowHighSlotFailurePhys2Fail();
+            TestMemGrowHighSlotFailurePhys2MapFail();
 
             Console.WriteLine();
             if (failures == 0) { Console.WriteLine("VMM: ALL TESTS PASSED"); return 0; }
@@ -2051,13 +2056,22 @@ namespace Osb.Kernel.Unit
         // PD->PT link tracking, multiple PT records (more than MaxPdFrames),
         // Unmap/PT tracking compaction, UnmapAndReleaseTables, empty-table
         // reclamation, and slot metadata cleanup and reuse.
+        //
+        // Cleanup hardening: every allocation (block, pt, each segPhys[],
+        // phys2, each VA reservation) is tracked with an ownership flag.
+        // The finally block frees exactly the resources that were
+        // successfully allocated, exactly once. UnmapAndReleaseTables may
+        // already have released PT/PD frames and reset their tracking counts,
+        // so the manual free loops iterate zero times in that case (no
+        // double-free). An assertion failure anywhere in the try block still
+        // runs finally, so no resource is leaked by a failed assertion.
         private static int TestMemGrowHighSlotHierarchy()
         {
 #if !TEST_HOST
             Check(false, "T26: TEST_HOST only");
             return 0;
 #else
-            // Find a free slot with a high index (not slot 1 or low numbers).
+            // ---- T26 setup: find a high free slot ---
             int slot = -1;
             for (int s = Scheduler.Count - 1; s >= 1; s--)
                 if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
@@ -2066,11 +2080,360 @@ namespace Osb.Kernel.Unit
 
             ulong baselineUsed = PhysicalMemory.Used;
 
-            // Allocate block + 3 page-table frames (same as SetupSlot).
-            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
-            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
-            if (block == 0 || pt == 0) { Check(false, "T26: block+pt"); return 1; }
+            // Ownership tracking for cleanup (exactly-once free).
+            bool blockAllocated = false;
+            bool ptAllocated = false;
+            bool phys2Allocated = false;
+            bool[] segAllocated = new bool[4];
+            bool[] segReserved = new bool[4];
+            ulong[] segResVas = new ulong[4];
 
+            ulong block = 0;
+            ulong pt = 0;
+            ulong cr3 = 0;
+            ulong phys2 = 0;
+            ulong[] segVas = new ulong[4];
+            ulong[] segPhys = new ulong[4];
+            int segCount = 0;
+
+            try
+            {
+                // ---- T26 setup: block + 3 page-table frames ---
+                // Track each allocation independently so a partial failure
+                // frees only what succeeded.
+                block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+                if (block == 0) { Check(false, "T26: block alloc failed"); return 1; }
+                blockAllocated = true;
+
+                pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+                if (pt == 0) { Check(false, "T26: pt alloc failed"); return 1; } // finally frees block
+                ptAllocated = true;
+
+                cr3 = pt;
+                Scheduler._tasks.ublock[slot] = block;
+                Scheduler._tasks.ptphys[slot] = pt;
+                Scheduler._tasks.cr3[slot] = cr3;
+                Scheduler._tasks.state[slot] = Layout.TaskReady;
+                Scheduler._tasks.vmmReserveCount[slot] = 0;
+                Scheduler._tasks.vmmMapCount[slot] = 0;
+                Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+                Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+                Scheduler._tasks.userFrames[slot] = 0;
+                Scheduler._tasks.userBlockCount[slot] = 0;
+                Scheduler._tasks.regionCount[slot] = 0;
+                Scheduler._tasks.vmmArenaReserved[slot] = 0;
+                Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+                Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+                Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+                Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+                for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
+                Scheduler.Current = slot;
+
+                bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+                if (!regInit) { Check(false, "T26: initial regions failed"); return 1; }
+
+                // ---- T26a: Map multiple 2 MiB segments across PD entries ---
+                // Each segment needs its own PT frame. With MaxPdFrames=2 and
+                // MaxPtFrames=8, we can track more PT frames than PD frames,
+                // exercising PT tracking compaction.
+                for (int i = 0; i < 4; i++)
+                {
+                    // Place each segment 2 MiB apart so they land in different PD entries.
+                    ulong va = Layout.DynamicUserBase + (ulong)i * Layout.ArenaAlign;
+                    // Reserve the VA range before mapping (Map requires a reservation).
+                    ulong resR = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
+                    if (resR == 0UL)
+                    {
+                        Check(false, $"T26a: reservation for segment {i} failed");
+                        break; // no reservation to release
+                    }
+                    segResVas[i] = resR;
+                    segReserved[i] = true;
+
+                    // Use the reserved VA for the mapping.
+                    ulong mapVa = resR;
+                    ulong phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+                    if (phys == 0UL)
+                    {
+                        Check(false, $"T26a: phys alloc for segment {i} failed");
+                        // Release the reservation we just created.
+                        Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
+                        segReserved[i] = false;
+                        break; // phys not allocated, nothing to free
+                    }
+                    segAllocated[i] = true;
+
+                    int mapR = Vmm.Map(cr3, mapVa, phys, 512,
+                        (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+                    if (mapR != 0)
+                    {
+                        Check(false, $"T26a: map for segment {i} failed");
+                        // Free the just-allocated frame exactly once.
+                        PhysicalMemory.Free(phys, 512);
+                        segAllocated[i] = false;
+                        // Release the reservation created for this segment.
+                        Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
+                        segReserved[i] = false;
+                        break;
+                    }
+
+                    // Don't increment segCount until allocation and mapping
+                    // have both succeeded.
+                    segVas[segCount] = mapVa;
+                    segPhys[segCount] = phys;
+                    segCount++;
+                }
+                Check(segCount >= 3, $"T26a: mapped {segCount} segments on high slot");
+                Check(Scheduler._tasks.vmmPtFrameCount[slot] >= 3,
+                    "T26a: at least 3 PT frames tracked");
+                Check(Scheduler._tasks.vmmPdFrameCount[slot] >= 1,
+                    "T26a: at least 1 PD frame tracked");
+                Check(Scheduler._tasks.vmmPdFrameCount[slot] <= Scheduler.MaxPdFrames,
+                    "T26a: PD frame count within MaxPdFrames");
+
+                // ---- T26b: Verify PDPT->PD and PD->PT links for each segment ---
+                for (int i = 0; i < segCount; i++)
+                {
+                    ulong va = segVas[i];
+                    int pdptIndex = (int)((va >> PdptShift) & PdptIndexMask);
+                    int pdIndex = (int)((va >> PdShift) & PdIndexMask);
+                    Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] != 0,
+                        $"T26b: PDPT entry present for segment {i}");
+                    int pdFrameIdx = FindPdFrame(slot, pdptIndex);
+                    Check(pdFrameIdx >= 0, $"T26b: PD frame tracked for segment {i}");
+                    ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
+                    int ptFrameIdx = FindPtFrame(slot, pdIndex, pdFrame);
+                    Check(ptFrameIdx >= 0, $"T26b: PT frame tracked for segment {i}");
+                    Check(PtFrameParentPd(slot, ptFrameIdx) == pdFrame,
+                        $"T26b: PT parent PD association correct for segment {i}");
+                    Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdFrameIdx) * 512 + pdIndex] != 0,
+                        $"T26b: PD entry present for segment {i}");
+                }
+
+                // ---- T26c: Unmap middle segments and verify PT tracking compaction ---
+                // Unmap segments 1 and 2, leaving 0 and 3. This creates gaps in
+                // the PT tracking array and exercises compaction on re-map.
+                int unmapR = Vmm.Unmap(cr3, segVas[1], 512);
+                Check(unmapR == 0, "T26c: unmap segment 1 succeeds");
+                unmapR = Vmm.Unmap(cr3, segVas[2], 512);
+                Check(unmapR == 0, "T26c: unmap segment 2 succeeds");
+                Check(Scheduler._tasks.vmmMapCount[slot] == 1024,
+                    "T26c: mapping count after two unmaps");
+                // Empty PT/PD frames may be retained but unmapped segments are gone.
+
+                // ---- T26d: Re-map segment 2 verifies hierarchy recreation ---
+                phys2 = PhysicalMemory.Alloc(512, Layout.FrameSize);
+                if (phys2 == 0UL)
+                {
+                    Check(false, "T26d: phys for re-map failed");
+                    phys2Allocated = false;
+                }
+                else
+                {
+                    phys2Allocated = true;
+                }
+                int mapR2 = Vmm.Map(cr3, segVas[2], phys2, 512,
+                    (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+                Check(mapR2 == 0, "T26d: re-map segment 2 succeeds");
+                int pdptIndex2 = (int)((segVas[2] >> PdptShift) & PdptIndexMask);
+                int pdIndex2 = (int)((segVas[2] >> PdShift) & PdIndexMask);
+                Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex2] != 0,
+                    "T26d: PDPT entry present after re-map");
+                int pdFrameIdx2 = FindPdFrame(slot, pdptIndex2);
+                Check(pdFrameIdx2 >= 0, "T26d: PD frame tracked after re-map");
+                ulong pdFrame2 = PdFramePhys(slot, pdFrameIdx2);
+                int ptFrameIdx2 = FindPtFrame(slot, pdIndex2, pdFrame2);
+                Check(ptFrameIdx2 >= 0, "T26d: PT frame tracked after re-map");
+                Check(PtFrameParentPd(slot, ptFrameIdx2) == pdFrame2,
+                    "T26d: PT parent PD association correct after re-map");
+
+                // ---- T26e: UnmapAndReleaseTables releases child-before-parent ---
+                // Verify PT/PD frames are still tracked (retained after unmaps) before release.
+                int ptCountBefore = Scheduler._tasks.vmmPtFrameCount[slot];
+                int pdCountBefore = Scheduler._tasks.vmmPdFrameCount[slot];
+                Check(ptCountBefore > 0, "T26e: PT frames tracked before release");
+                Check(pdCountBefore > 0, "T26e: PD frames tracked before release");
+
+                int releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[0], 512, 0, 0);
+                Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 0 succeeds");
+                releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[2], 512, 0, 0);
+                Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 2 succeeds");
+                if (segCount > 3)
+                {
+                    releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[3], 512, 0, 0);
+                    Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 3 succeeds");
+                }
+                Check(Scheduler._tasks.vmmMapCount[slot] == 0,
+                    "T26e: mapping count back to 0 after releases");
+
+                // ---- T26f: Empty-table reclamation ---
+                // After releases, all PT/PD frames should be freed (counts back to 0).
+                Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0,
+                    "T26f: PT frames released after reclamation");
+                Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0,
+                    "T26f: PD frames released after reclamation");
+            }
+            finally
+            {
+                // ---- T26g: Slot metadata cleanup and reuse ---
+                // Free caller-owned data frames exactly once. VMM never frees
+                // caller-owned frames; Unmap/UnmapAndReleaseTables only release
+                // PT/PD table frames, not the data backing them.
+                for (int i = 0; i < segCount; i++)
+                    if (segAllocated[i]) PhysicalMemory.Free(segPhys[i], 512);
+                // phys2 is a separate allocation (replacement for segment 2),
+                // freed exactly once — not through any user-block path.
+                if (phys2Allocated) PhysicalMemory.Free(phys2, 512);
+                if (blockAllocated) PhysicalMemory.Free(block, Layout.BlockFrames);
+                if (ptAllocated) PhysicalMemory.Free(pt, 3);
+
+                // Release reservations that were created but not consumed by
+                // a successful map (partial failures).
+                for (int i = 0; i < 4; i++)
+                    if (segReserved[i] && !segAllocated[i])
+                        Vmm.ReleaseVa(cr3, segResVas[i], Layout.ArenaAlign);
+
+                // Free all tracked PT/PD frames exactly once. If
+                // UnmapAndReleaseTables already released them, the tracking
+                // counts are 0 and these loops are no-ops (no double-free).
+                for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                    PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+                Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+                for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                    PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+                Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+
+                // Clear all TEST_HOST hierarchy fields.
+                for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+                for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
+                // Clear reservation, mapping, region, arena metadata.
+                Scheduler._tasks.vmmReserveCount[slot] = 0;
+                Scheduler._tasks.vmmMapCount[slot] = 0;
+                Scheduler._tasks.regionCount[slot] = 0;
+                Scheduler._tasks.vmmArenaReserved[slot] = 0;
+                Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+                Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+                Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+                Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+                Scheduler._tasks.userFrames[slot] = 0;
+                Scheduler._tasks.userBlockCount[slot] = 0;
+                Scheduler._tasks.ublock[slot] = 0;
+                Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+                // Return slot to free state — immediately reusable.
+                Scheduler._tasks.state[slot] = Layout.TaskFree;
+                Scheduler.Current = 0;
+            }
+
+            // PMM baseline: all caller-owned data frames freed, no leak.
+            Check(PhysicalMemory.Used == baselineUsed,
+                "T26g: PMM Used back to baseline — no data-frame leak");
+            // All metadata zeroed.
+            Check(Scheduler._tasks.vmmMapCount[slot] == 0, "T26g: mapping count zero");
+            Check(Scheduler._tasks.vmmReserveCount[slot] == 0, "T26g: reservation count zero");
+            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0, "T26g: PT frame count zero");
+            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0, "T26g: PD frame count zero");
+            Check(Scheduler._tasks.vmmArenaReserved[slot] == 0, "T26g: arena reserved zero");
+            Check(Scheduler._tasks.vmmArenaBaseVa[slot] == 0UL, "T26g: arena base VA zero");
+            Check(Scheduler._tasks.userBlockCount[slot] == 0, "T26g: user block count zero");
+            Check(Scheduler._tasks.regionCount[slot] == 0, "T26g: region count zero");
+            // TEST_HOST hierarchy fields cleared.
+            for (int p = 0; p < 512; p++)
+                Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == 0, "T26g: PDPT entry cleared");
+            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++)
+                Check(Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] == 0, "T26g: PD entry cleared");
+            // Slot is free and immediately reusable.
+            Check(Scheduler._tasks.state[slot] == Layout.TaskFree, "T26g: slot state TaskFree");
+
+            // Verify slot can be reused immediately.
+            int slot2 = SetupSlot();
+            Check(slot2 >= 0, "T26g: slot reusable after cleanup");
+            if (slot2 >= 0)
+            {
+                // TeardownSlot handles the rest of slot2 cleanup.
+                TeardownSlot(slot2);
+            }
+
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // ---- Test 26 failure-injection: block alloc succeeds, PT alloc fails ---
+        // Verifies that a partial setup failure frees the block and leaves
+        // the slot reusable with PMM back to baseline.
+        private static int TestMemGrowHighSlotFailureBlockOkPtFail()
+        {
+#if !TEST_HOST
+            Check(false, "T26-fail: TEST_HOST only");
+            return 0;
+#else
+            int slot = -1;
+            for (int s = Scheduler.Count - 1; s >= 1; s--)
+                if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
+            if (slot < 0) { Check(false, "T26-fail: no free slot"); return 1; }
+
+            ulong baselineUsed = PhysicalMemory.Used;
+
+            // Block succeeds, PT fails.
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            Check(block != 0UL, "T26-fail-block-ok-pt-fail: block allocated");
+            PhysicalMemory.SetFailAlloc(true);
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            Check(pt == 0UL, "T26-fail-block-ok-pt-fail: PT alloc returns 0 on injected failure");
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+
+            Check(PhysicalMemory.Used == baselineUsed, "T26-fail-block-ok-pt-fail: PMM back to baseline");
+
+            // Slot must be reusable.
+            int slot2 = SetupSlot();
+            Check(slot2 >= 0, "T26-fail-block-ok-pt-fail: slot reusable");
+            if (slot2 >= 0) TeardownSlot(slot2);
+
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // ---- Test 26 failure-injection: block alloc fails ---
+        private static int TestMemGrowHighSlotFailureBlockFail()
+        {
+#if !TEST_HOST
+            Check(false, "T26-fail: TEST_HOST only");
+            return 0;
+#else
+            ulong baselineUsedBf = PhysicalMemory.Used;
+            PhysicalMemory.SetFailAlloc(true);
+            ulong blockBf = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            Check(blockBf == 0UL, "T26-fail-block-fail: block alloc returns 0 on injected failure");
+            PhysicalMemory.SetFailAlloc(false);
+            Check(PhysicalMemory.Used == baselineUsedBf, "T26-fail-block-fail: PMM back to baseline");
+            int slotBf = SetupSlot();
+            Check(slotBf >= 0, "T26-fail-block-fail: slot reusable");
+            if (slotBf >= 0) TeardownSlot(slotBf);
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // ---- Test 26 failure-injection: segment phys alloc fails after reservation ---
+        // Verifies that a reservation created for a segment is released when
+        // the data-frame allocation fails, and PMM returns to baseline.
+        private static int TestMemGrowHighSlotFailureSegPhysFail()
+        {
+#if !TEST_HOST
+            Check(false, "T26-fail: TEST_HOST only");
+            return 0;
+#else
+            int slot = -1;
+            for (int s = Scheduler.Count - 1; s >= 1; s--)
+                if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
+            if (slot < 0) { Check(false, "T26-fail: no free slot"); return 1; }
+
+            ulong baselineUsed = PhysicalMemory.Used;
+
+            // Allocate block + pt (same as T26 setup).
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            Check(block != 0UL, "T26-fail-seg: block allocated");
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            Check(pt != 0UL, "T26-fail-seg: pt allocated");
             ulong cr3 = pt;
             Scheduler._tasks.ublock[slot] = block;
             Scheduler._tasks.ptphys[slot] = pt;
@@ -2093,198 +2456,223 @@ namespace Osb.Kernel.Unit
             Scheduler.Current = slot;
 
             bool regInit = Scheduler.RegisterInitialRegions(slot, block);
-            Check(regInit, $"T26: initial regions registered on high slot {slot}");
+            Check(regInit, "T26-fail-seg: initial regions registered");
 
-            // ---- T26a: Map multiple 2 MiB segments across PD entries ---
-            // Each segment needs its own PT frame. With MaxPdFrames=2 and
-            // MaxPtFrames=8, we can track more PT frames than PD frames,
-            // exercising PT tracking compaction.
-            ulong[] segVas = new ulong[4];
-            ulong[] segPhys = new ulong[4];
-            int segCount = 0;
-            for (int i = 0; i < 4; i++)
-            {
-                // Place each segment 2 MiB apart so they land in different PD entries.
-                ulong va = Layout.DynamicUserBase + (ulong)i * Layout.ArenaAlign;
-                // Reserve the VA range before mapping (Map requires a reservation).
-                ulong resR = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
-                Check(resR != 0UL, $"T26a: reservation for segment {i}");
-                // Use the reserved VA for the mapping.
-                ulong mapVa = resR;
-                ulong phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
-                if (phys == 0UL) break;
-                int mapR = Vmm.Map(cr3, mapVa, phys, 512,
-                    (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
-                if (mapR != 0)
-                {
-                    PhysicalMemory.Free(phys, 512);
-                    break;
-                }
-                segVas[segCount] = mapVa;
-                segPhys[segCount] = phys;
-                segCount++;
-            }
-            Check(segCount >= 3, $"T26a: mapped {segCount} segments on high slot");
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] >= 3,
-                "T26a: at least 3 PT frames tracked");
-            Check(Scheduler._tasks.vmmPdFrameCount[slot] >= 1,
-                "T26a: at least 1 PD frame tracked");
-            Check(Scheduler._tasks.vmmPdFrameCount[slot] <= Scheduler.MaxPdFrames,
-                "T26a: PD frame count within MaxPdFrames");
+            // Reserve a VA for segment 0, then fail the phys alloc.
+            ulong resR = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
+            Check(resR != 0UL, "T26-fail-seg: reservation created");
+            PhysicalMemory.SetFailAlloc(true);
+            ulong phys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys == 0UL, "T26-fail-seg: phys alloc returns 0 on injected failure");
+            PhysicalMemory.SetFailAlloc(false);
+            // Release the reservation — no map consumed it.
+            int releaseR = Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
+            Check(releaseR == 0, "T26-fail-seg: reservation released after alloc failure");
 
-            // ---- T26b: Verify PDPT->PD and PD->PT links for each segment ---
-            for (int i = 0; i < segCount; i++)
-            {
-                ulong va = segVas[i];
-                int pdptIndex = (int)((va >> PdptShift) & PdptIndexMask);
-                int pdIndex = (int)((va >> PdShift) & PdIndexMask);
-                Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex] != 0,
-                    $"T26b: PDPT entry present for segment {i}");
-                int pdFrameIdx = FindPdFrame(slot, pdptIndex);
-                Check(pdFrameIdx >= 0, $"T26b: PD frame tracked for segment {i}");
-                ulong pdFrame = PdFramePhys(slot, pdFrameIdx);
-                int ptFrameIdx = FindPtFrame(slot, pdIndex, pdFrame);
-                Check(ptFrameIdx >= 0, $"T26b: PT frame tracked for segment {i}");
-                Check(PtFrameParentPd(slot, ptFrameIdx) == pdFrame,
-                    $"T26b: PT parent PD association correct for segment {i}");
-                Check(Scheduler._tasks.vmmPdPresent[(slot * Scheduler.MaxPdFrames + pdFrameIdx) * 512 + pdIndex] != 0,
-                    $"T26b: PD entry present for segment {i}");
-            }
-
-            // ---- T26c: Unmap middle segments and verify PT tracking compaction ---
-            // Unmap segments 1 and 2, leaving 0 and 3. This creates gaps in
-            // the PT tracking array and exercises compaction on re-map.
-            int unmapR = Vmm.Unmap(cr3, segVas[1], 512);
-            Check(unmapR == 0, "T26c: unmap segment 1 succeeds");
-            unmapR = Vmm.Unmap(cr3, segVas[2], 512);
-            Check(unmapR == 0, "T26c: unmap segment 2 succeeds");
-            Check(Scheduler._tasks.vmmMapCount[slot] == 1024,
-                "T26c: mapping count after two unmaps");
-            // Empty PT/PD frames may be retained but unmapped segments are gone.
-
-            // ---- T26d: Re-map segment 2 verifies hierarchy recreation ---
-            ulong phys2 = PhysicalMemory.Alloc(512, Layout.FrameSize);
-            Check(phys2 != 0UL, "T26d: phys for re-map");
-            int mapR2 = Vmm.Map(cr3, segVas[2], phys2, 512,
-                (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
-            Check(mapR2 == 0, "T26d: re-map segment 2 succeeds");
-            int pdptIndex2 = (int)((segVas[2] >> PdptShift) & PdptIndexMask);
-            int pdIndex2 = (int)((segVas[2] >> PdShift) & PdIndexMask);
-            Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex2] != 0,
-                "T26d: PDPT entry present after re-map");
-            int pdFrameIdx2 = FindPdFrame(slot, pdptIndex2);
-            Check(pdFrameIdx2 >= 0, "T26d: PD frame tracked after re-map");
-            ulong pdFrame2 = PdFramePhys(slot, pdFrameIdx2);
-            int ptFrameIdx2 = FindPtFrame(slot, pdIndex2, pdFrame2);
-            Check(ptFrameIdx2 >= 0, "T26d: PT frame tracked after re-map");
-            Check(PtFrameParentPd(slot, ptFrameIdx2) == pdFrame2,
-                "T26d: PT parent PD association correct after re-map");
-
-            // ---- T26e: UnmapAndReleaseTables releases child-before-parent ---
-            // Verify PT/PD frames are still tracked (retained after unmaps) before release.
-            int ptCountBefore = Scheduler._tasks.vmmPtFrameCount[slot];
-            int pdCountBefore = Scheduler._tasks.vmmPdFrameCount[slot];
-            Check(ptCountBefore > 0, "T26e: PT frames tracked before release");
-            Check(pdCountBefore > 0, "T26e: PD frames tracked before release");
-
-            int releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[0], 512, 0, 0);
-            Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 0 succeeds");
-            releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[2], 512, 0, 0);
-            Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 2 succeeds");
-            if (segCount > 3)
-            {
-                releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[3], 512, 0, 0);
-                Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 3 succeeds");
-            }
-            Check(Scheduler._tasks.vmmMapCount[slot] == 0,
-                "T26e: mapping count back to 0 after releases");
-
-            // ---- T26f: Empty-table reclamation ---
-            // After releases, all PT/PD frames should be freed (counts back to 0).
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0,
-                "T26f: PT frames released after reclamation");
-            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0,
-                "T26f: PD frames released after reclamation");
-
-            // ---- T26g: Slot metadata cleanup and reuse ---
-            // Free caller-owned data frames exactly once. VMM never frees
-            // caller-owned frames; Unmap/UnmapAndReleaseTables only release
-            // PT/PD table frames, not the data backing them.
-            for (int i = 0; i < segCount; i++)
-            {
-                PhysicalMemory.Free(segPhys[i], 512);
-            }
-            // phys2 is a separate allocation (replacement for segment 2),
-            // freed exactly once — not through any user-block path.
-            PhysicalMemory.Free(phys2, 512);
-            // Free all tracked PT/PD frames exactly once.
+            // Cleanup block + pt.
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            // Free any tracked PT/PD frames (unmap retains them).
             for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
                 PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
             Scheduler._tasks.vmmPdFrameCount[slot] = 0;
             for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
                 PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
             Scheduler._tasks.vmmPtFrameCount[slot] = 0;
-            // Clear all TEST_HOST hierarchy fields.
-            for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
-            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
-            // Clear reservation, mapping, region, arena metadata.
-            Scheduler._tasks.vmmReserveCount[slot] = 0;
-            Scheduler._tasks.vmmMapCount[slot] = 0;
-            Scheduler._tasks.regionCount[slot] = 0;
-            Scheduler._tasks.vmmArenaReserved[slot] = 0;
-            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
-            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
-            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
-            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
-            // Free block and ptphys frames.
-            PhysicalMemory.Free(block, Layout.BlockFrames);
-            PhysicalMemory.Free(pt, 3);
-            // Return slot to free state — immediately reusable.
             Scheduler._tasks.state[slot] = Layout.TaskFree;
             Scheduler._tasks.cr3[slot] = AddressSpace.Master;
             Scheduler._tasks.ublock[slot] = 0;
             Scheduler._tasks.ptphys[slot] = 0;
             Scheduler.Current = 0;
 
-            // PMM baseline: all caller-owned data frames freed, no leak.
-            Check(PhysicalMemory.Used == baselineUsed,
-                "T26g: PMM Used back to baseline — no data-frame leak");
-            // All metadata zeroed.
-            Check(Scheduler._tasks.vmmMapCount[slot] == 0,
-                "T26g: mapping count zero");
-            Check(Scheduler._tasks.vmmReserveCount[slot] == 0,
-                "T26g: reservation count zero");
-            Check(Scheduler._tasks.vmmPtFrameCount[slot] == 0,
-                "T26g: PT frame count zero");
-            Check(Scheduler._tasks.vmmPdFrameCount[slot] == 0,
-                "T26g: PD frame count zero");
-            Check(Scheduler._tasks.vmmArenaReserved[slot] == 0,
-                "T26g: arena reserved zero");
-            Check(Scheduler._tasks.vmmArenaBaseVa[slot] == 0UL,
-                "T26g: arena base VA zero");
-            Check(Scheduler._tasks.userBlockCount[slot] == 0,
-                "T26g: user block count zero");
-            Check(Scheduler._tasks.regionCount[slot] == 0,
-                "T26g: region count zero");
-            // TEST_HOST hierarchy fields cleared.
-            for (int p = 0; p < 512; p++)
-                Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + p] == 0,
-                    "T26g: PDPT entry cleared");
-            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++)
-                Check(Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] == 0,
-                    "T26g: PD entry cleared");
-            // Slot is free and immediately reusable.
-            Check(Scheduler._tasks.state[slot] == Layout.TaskFree,
-                "T26g: slot state TaskFree");
+            Check(PhysicalMemory.Used == baselineUsed, "T26-fail-seg: PMM back to baseline");
 
-            // Verify slot can be reused immediately.
             int slot2 = SetupSlot();
-            Check(slot2 >= 0, "T26g: slot reusable after cleanup");
-            if (slot2 >= 0)
-            {
-                // TeardownSlot handles the rest of slot2 cleanup.
-                TeardownSlot(slot2);
-            }
+            Check(slot2 >= 0, "T26-fail-seg: slot reusable");
+            if (slot2 >= 0) TeardownSlot(slot2);
+
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // ---- Test 26 failure-injection: phys2 alloc fails ---
+        // Verifies that a failed replacement-frame allocation leaves no leak
+        // and the slot remains reusable.
+        private static int TestMemGrowHighSlotFailurePhys2Fail()
+        {
+#if !TEST_HOST
+            Check(false, "T26-fail: TEST_HOST only");
+            return 0;
+#else
+            int slot = -1;
+            for (int s = Scheduler.Count - 1; s >= 1; s--)
+                if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
+            if (slot < 0) { Check(false, "T26-fail: no free slot"); return 1; }
+
+            ulong baselineUsed = PhysicalMemory.Used;
+
+            // Allocate block + pt + one segment (normal path).
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            Check(block != 0UL, "T26-fail-phys2: block allocated");
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            Check(pt != 0UL, "T26-fail-phys2: pt allocated");
+            ulong cr3 = pt;
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+            Scheduler._tasks.cr3[slot] = cr3;
+            Scheduler._tasks.state[slot] = Layout.TaskReady;
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+            for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
+            Scheduler.Current = slot;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T26-fail-phys2: initial regions registered");
+
+            // Map one segment normally.
+            ulong resR = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
+            Check(resR != 0UL, "T26-fail-phys2: reservation created");
+            ulong segPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(segPhys != 0UL, "T26-fail-phys2: seg phys allocated");
+            int mapR = Vmm.Map(cr3, resR, segPhys, 512, (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T26-fail-phys2: segment mapped");
+
+            // Now fail the phys2 alloc (replacement frame).
+            PhysicalMemory.SetFailAlloc(true);
+            ulong phys2 = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys2 == 0UL, "T26-fail-phys2: phys2 alloc returns 0 on injected failure");
+            PhysicalMemory.SetFailAlloc(false);
+
+            // Cleanup: free segment data, block, pt.
+            PhysicalMemory.Free(segPhys, 512);
+            int unmapR = Vmm.Unmap(cr3, resR, 512);
+            Check(unmapR == 0, "T26-fail-phys2: segment unmapped");
+            int releaseR2 = Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
+            Check(releaseR2 == 0, "T26-fail-phys2: reservation released");
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            // Free any tracked PT/PD frames (unmap retains them).
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            Check(PhysicalMemory.Used == baselineUsed, "T26-fail-phys2: PMM back to baseline");
+
+            int slot2 = SetupSlot();
+            Check(slot2 >= 0, "T26-fail-phys2: slot reusable");
+            if (slot2 >= 0) TeardownSlot(slot2);
+
+            return failures == 0 ? 0 : 1;
+#endif
+        }
+
+        // ---- Test 26 failure-injection: replacement mapping fails after successful allocation ---
+        // Verifies that a phys2 frame allocated but not mapped is freed during
+        // cleanup, and PMM returns to baseline.
+        private static int TestMemGrowHighSlotFailurePhys2MapFail()
+        {
+#if !TEST_HOST
+            Check(false, "T26-fail: TEST_HOST only");
+            return 0;
+#else
+            int slot = -1;
+            for (int s = Scheduler.Count - 1; s >= 1; s--)
+                if (Scheduler._tasks.state[s] == Layout.TaskFree) { slot = s; break; }
+            if (slot < 0) { Check(false, "T26-fail: no free slot"); return 1; }
+
+            ulong baselineUsed = PhysicalMemory.Used;
+
+            // Allocate block + pt + one segment (normal path).
+            ulong block = PhysicalMemory.Alloc(Layout.BlockFrames, Layout.BlockAlign);
+            Check(block != 0UL, "T26-fail-map2: block allocated");
+            ulong pt = PhysicalMemory.Alloc(3, Layout.FrameSize);
+            Check(pt != 0UL, "T26-fail-map2: pt allocated");
+            ulong cr3 = pt;
+            Scheduler._tasks.ublock[slot] = block;
+            Scheduler._tasks.ptphys[slot] = pt;
+            Scheduler._tasks.cr3[slot] = cr3;
+            Scheduler._tasks.state[slot] = Layout.TaskReady;
+            Scheduler._tasks.vmmReserveCount[slot] = 0;
+            Scheduler._tasks.vmmMapCount[slot] = 0;
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.userFrames[slot] = 0;
+            Scheduler._tasks.userBlockCount[slot] = 0;
+            Scheduler._tasks.regionCount[slot] = 0;
+            Scheduler._tasks.vmmArenaReserved[slot] = 0;
+            Scheduler._tasks.vmmArenaMapCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPtFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaPdFrameCount[slot] = 0;
+            Scheduler._tasks.vmmArenaBaseVa[slot] = 0;
+            for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
+            for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
+            Scheduler.Current = slot;
+
+            bool regInit = Scheduler.RegisterInitialRegions(slot, block);
+            Check(regInit, "T26-fail-map2: initial regions registered");
+
+            // Map one segment normally.
+            ulong resR = Vmm.ReserveVaAligned(cr3, Layout.ArenaAlign, Layout.FrameSize);
+            Check(resR != 0UL, "T26-fail-map2: reservation created");
+            ulong segPhys = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(segPhys != 0UL, "T26-fail-map2: seg phys allocated");
+            int mapR = Vmm.Map(cr3, resR, segPhys, 512, (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR == 0, "T26-fail-map2: segment mapped");
+
+            // Allocate phys2 (succeeds), then fail the map.
+            ulong phys2 = PhysicalMemory.Alloc(512, Layout.FrameSize);
+            Check(phys2 != 0UL, "T26-fail-map2: phys2 allocated");
+            // Force map failure by passing an invalid VA (already mapped range).
+            int mapR2 = Vmm.Map(cr3, resR, phys2, 512, (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
+            Check(mapR2 != 0, "T26-fail-map2: re-map returns error on duplicate VA");
+
+            // Cleanup: free segPhys, phys2 (not mapped, must be freed directly),
+            // block, pt, unmap + release reservation.
+            PhysicalMemory.Free(segPhys, 512);
+            PhysicalMemory.Free(phys2, 512);
+            int unmapR = Vmm.Unmap(cr3, resR, 512);
+            Check(unmapR == 0, "T26-fail-map2: segment unmapped");
+            int releaseR2 = Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
+            Check(releaseR2 == 0, "T26-fail-map2: reservation released");
+            PhysicalMemory.Free(block, Layout.BlockFrames);
+            PhysicalMemory.Free(pt, 3);
+            // Free any tracked PT/PD frames (unmap retains them).
+            for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPdFrames[slot * Scheduler.MaxPdFrames + b], 1);
+            Scheduler._tasks.vmmPdFrameCount[slot] = 0;
+            for (int b = 0; b < Scheduler._tasks.vmmPtFrameCount[slot]; b++)
+                PhysicalMemory.Free(Scheduler._tasks.vmmPtFrames[slot * Scheduler.MaxPtFrames + b], 1);
+            Scheduler._tasks.vmmPtFrameCount[slot] = 0;
+            Scheduler._tasks.state[slot] = Layout.TaskFree;
+            Scheduler._tasks.cr3[slot] = AddressSpace.Master;
+            Scheduler._tasks.ublock[slot] = 0;
+            Scheduler._tasks.ptphys[slot] = 0;
+            Scheduler.Current = 0;
+
+            Check(PhysicalMemory.Used == baselineUsed, "T26-fail-map2: PMM back to baseline");
+
+            int slot2 = SetupSlot();
+            Check(slot2 >= 0, "T26-fail-map2: slot reusable");
+            if (slot2 >= 0) TeardownSlot(slot2);
 
             return failures == 0 ? 0 : 1;
 #endif

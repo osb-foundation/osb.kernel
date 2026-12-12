@@ -2288,11 +2288,24 @@ namespace Osb.Kernel.Unit
                 if (blockAllocated) PhysicalMemory.Free(block, Layout.BlockFrames);
                 if (ptAllocated) PhysicalMemory.Free(pt, 3);
 
-                // Release reservations that were created but not consumed by
-                // a successful map (partial failures).
+                // Release every reservation successfully created by T26,
+                // regardless of whether its segment was successfully mapped.
+                // Mappings must be removed before releasing reservations
+                // (ReleaseVa rejects overlapping mappings).
                 for (int i = 0; i < 4; i++)
-                    if (segReserved[i] && !segAllocated[i])
-                        Vmm.ReleaseVa(cr3, segResVas[i], Layout.ArenaAlign);
+                {
+                    if (!segReserved[i]) continue; // reservation never created (or already released inline)
+
+                    // Remove any mapping at this VA before releasing the
+                    // reservation. Safe even if already unmapped (e.g., by
+                    // T26c/T26e UnmapAndReleaseTables).
+                    Vmm.Unmap(cr3, segResVas[i], 512);
+
+                    // Release the reservation through the VMM API — this
+                    // decrements vmmReserveCount and removes the record.
+                    int releaseR = Vmm.ReleaseVa(cr3, segResVas[i], Layout.ArenaAlign);
+                    Check(releaseR == 0, $"T26g: reservation {i} released via Vmm.ReleaseVa");
+                }
 
                 // Free all tracked PT/PD frames exactly once. If
                 // UnmapAndReleaseTables already released them, the tracking
@@ -2308,7 +2321,8 @@ namespace Osb.Kernel.Unit
                 for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
                 for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
                 // Clear reservation, mapping, region, arena metadata.
-                Scheduler._tasks.vmmReserveCount[slot] = 0;
+                // vmmReserveCount is decremented by Vmm.ReleaseVa calls above;
+                // do not zero it manually as a substitute for the API.
                 Scheduler._tasks.vmmMapCount[slot] = 0;
                 Scheduler._tasks.regionCount[slot] = 0;
                 Scheduler._tasks.vmmArenaReserved[slot] = 0;

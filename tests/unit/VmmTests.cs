@@ -2086,6 +2086,7 @@ namespace Osb.Kernel.Unit
             bool phys2Allocated = false;
             bool[] segAllocated = new bool[4];
             bool[] segReserved = new bool[4];
+            bool[] segMapped = new bool[4];   // tracks active mappings, independent of allocation state
             ulong[] segResVas = new ulong[4];
 
             ulong block = 0;
@@ -2182,6 +2183,7 @@ namespace Osb.Kernel.Unit
                     // have both succeeded.
                     segVas[segCount] = mapVa;
                     segPhys[segCount] = phys;
+                    segMapped[segCount] = true;   // mapping is now active
                     segCount++;
                 }
                 Check(segCount >= 3, $"T26a: mapped {segCount} segments on high slot");
@@ -2216,8 +2218,10 @@ namespace Osb.Kernel.Unit
                 // the PT tracking array and exercises compaction on re-map.
                 int unmapR = Vmm.Unmap(cr3, segVas[1], 512);
                 Check(unmapR == 0, "T26c: unmap segment 1 succeeds");
+                segMapped[1] = false;   // mapping removed by Unmap
                 unmapR = Vmm.Unmap(cr3, segVas[2], 512);
                 Check(unmapR == 0, "T26c: unmap segment 2 succeeds");
+                segMapped[2] = false;   // mapping removed by Unmap
                 Check(Scheduler._tasks.vmmMapCount[slot] == 1024,
                     "T26c: mapping count after two unmaps");
                 // Empty PT/PD frames may be retained but unmapped segments are gone.
@@ -2236,6 +2240,7 @@ namespace Osb.Kernel.Unit
                 int mapR2 = Vmm.Map(cr3, segVas[2], phys2, 512,
                     (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
                 Check(mapR2 == 0, "T26d: re-map segment 2 succeeds");
+                segMapped[2] = true;   // replacement mapping is now active
                 int pdptIndex2 = (int)((segVas[2] >> PdptShift) & PdptIndexMask);
                 int pdIndex2 = (int)((segVas[2] >> PdShift) & PdIndexMask);
                 Check(Scheduler._tasks.vmmPdptPresent[slot * 512 + pdptIndex2] != 0,
@@ -2257,12 +2262,15 @@ namespace Osb.Kernel.Unit
 
                 int releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[0], 512, 0, 0);
                 Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 0 succeeds");
+                segMapped[0] = false;   // mapping and tables released
                 releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[2], 512, 0, 0);
                 Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 2 succeeds");
+                segMapped[2] = false;   // mapping and tables released
                 if (segCount > 3)
                 {
                     releaseR = Vmm.UnmapAndReleaseTables(cr3, segVas[3], 512, 0, 0);
                     Check(releaseR == 0, "T26e: UnmapAndReleaseTables segment 3 succeeds");
+                    segMapped[3] = false;   // mapping and tables released
                 }
                 Check(Scheduler._tasks.vmmMapCount[slot] == 0,
                     "T26e: mapping count back to 0 after releases");
@@ -2277,9 +2285,36 @@ namespace Osb.Kernel.Unit
             finally
             {
                 // ---- T26g: Slot metadata cleanup and reuse ---
-                // Free caller-owned data frames exactly once. VMM never frees
-                // caller-owned frames; Unmap/UnmapAndReleaseTables only release
-                // PT/PD table frames, not the data backing them.
+                // Step 1: Remove any still-active mappings before freeing
+                // caller-owned data frames. segMapped tracks mapping state
+                // independently of allocation state.
+                for (int i = 0; i < segCount; i++)
+                {
+                    if (!segMapped[i]) continue;
+                    int unmapR = Vmm.Unmap(cr3, segVas[i], 512);
+                    Check(unmapR == 0, $"T26g: segment {i} unmapped before cleanup");
+                    segMapped[i] = false;
+                }
+
+                // Step 2: Release every reservation successfully created by T26,
+                // regardless of whether its segment was successfully mapped.
+                // Mappings have been removed above (step 1) or by T26c/T26e,
+                // so ReleaseVa will succeed.
+                for (int i = 0; i < 4; i++)
+                {
+                    if (!segReserved[i]) continue; // reservation never created (or already released inline)
+
+                    // Release the reservation through the VMM API — this
+                    // decrements vmmReserveCount and removes the record.
+                    int releaseR = Vmm.ReleaseVa(cr3, segResVas[i], Layout.ArenaAlign);
+                    Check(releaseR == 0, $"T26g: reservation {i} released via Vmm.ReleaseVa");
+                }
+
+                // Step 3: Free caller-owned data frames exactly once. VMM never
+                // frees caller-owned data frames; Unmap/UnmapAndReleaseTables
+                // only release PT/PD table frames, not the data backing them.
+                // Data frames are freed only after their mappings are gone
+                // (step 1) and their reservations are released (step 2).
                 for (int i = 0; i < segCount; i++)
                     if (segAllocated[i]) PhysicalMemory.Free(segPhys[i], 512);
                 // phys2 is a separate allocation (replacement for segment 2),
@@ -2288,26 +2323,7 @@ namespace Osb.Kernel.Unit
                 if (blockAllocated) PhysicalMemory.Free(block, Layout.BlockFrames);
                 if (ptAllocated) PhysicalMemory.Free(pt, 3);
 
-                // Release every reservation successfully created by T26,
-                // regardless of whether its segment was successfully mapped.
-                // Mappings must be removed before releasing reservations
-                // (ReleaseVa rejects overlapping mappings).
-                for (int i = 0; i < 4; i++)
-                {
-                    if (!segReserved[i]) continue; // reservation never created (or already released inline)
-
-                    // Remove any mapping at this VA before releasing the
-                    // reservation. Safe even if already unmapped (e.g., by
-                    // T26c/T26e UnmapAndReleaseTables).
-                    Vmm.Unmap(cr3, segResVas[i], 512);
-
-                    // Release the reservation through the VMM API — this
-                    // decrements vmmReserveCount and removes the record.
-                    int releaseR = Vmm.ReleaseVa(cr3, segResVas[i], Layout.ArenaAlign);
-                    Check(releaseR == 0, $"T26g: reservation {i} released via Vmm.ReleaseVa");
-                }
-
-                // Free all tracked PT/PD frames exactly once. If
+                // Step 4: Free all tracked PT/PD frames exactly once. If
                 // UnmapAndReleaseTables already released them, the tracking
                 // counts are 0 and these loops are no-ops (no double-free).
                 for (int b = 0; b < Scheduler._tasks.vmmPdFrameCount[slot]; b++)
@@ -2320,9 +2336,7 @@ namespace Osb.Kernel.Unit
                 // Clear all TEST_HOST hierarchy fields.
                 for (int p = 0; p < 512; p++) Scheduler._tasks.vmmPdptPresent[slot * 512 + p] = 0;
                 for (int p = 0; p < Scheduler.MaxPdFrames * 512; p++) Scheduler._tasks.vmmPdPresent[slot * Scheduler.MaxPdFrames * 512 + p] = 0;
-                // Clear reservation, mapping, region, arena metadata.
-                // vmmReserveCount is decremented by Vmm.ReleaseVa calls above;
-                // do not zero it manually as a substitute for the API.
+                // Clear mapping, region, arena metadata.
                 Scheduler._tasks.vmmMapCount[slot] = 0;
                 Scheduler._tasks.regionCount[slot] = 0;
                 Scheduler._tasks.vmmArenaReserved[slot] = 0;
@@ -2568,12 +2582,12 @@ namespace Osb.Kernel.Unit
             Check(phys2 == 0UL, "T26-fail-phys2: phys2 alloc returns 0 on injected failure");
             PhysicalMemory.SetFailAlloc(false);
 
-            // Cleanup: free segment data, block, pt.
-            PhysicalMemory.Free(segPhys, 512);
+            // Cleanup: unmap first, then release reservation, then free data frames.
             int unmapR = Vmm.Unmap(cr3, resR, 512);
             Check(unmapR == 0, "T26-fail-phys2: segment unmapped");
             int releaseR2 = Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
             Check(releaseR2 == 0, "T26-fail-phys2: reservation released");
+            PhysicalMemory.Free(segPhys, 512);
             PhysicalMemory.Free(block, Layout.BlockFrames);
             PhysicalMemory.Free(pt, 3);
             // Free any tracked PT/PD frames (unmap retains them).
@@ -2659,14 +2673,13 @@ namespace Osb.Kernel.Unit
             int mapR2 = Vmm.Map(cr3, resR, phys2, 512, (byte)(Vmm.ProtReadWrite | Vmm.ProtUser));
             Check(mapR2 != 0, "T26-fail-map2: re-map returns error on duplicate VA");
 
-            // Cleanup: free segPhys, phys2 (not mapped, must be freed directly),
-            // block, pt, unmap + release reservation.
-            PhysicalMemory.Free(segPhys, 512);
-            PhysicalMemory.Free(phys2, 512);
+            // Cleanup: unmap first, then release reservation, then free data frames.
             int unmapR = Vmm.Unmap(cr3, resR, 512);
             Check(unmapR == 0, "T26-fail-map2: segment unmapped");
             int releaseR2 = Vmm.ReleaseVa(cr3, resR, Layout.ArenaAlign);
             Check(releaseR2 == 0, "T26-fail-map2: reservation released");
+            PhysicalMemory.Free(segPhys, 512);
+            PhysicalMemory.Free(phys2, 512);
             PhysicalMemory.Free(block, Layout.BlockFrames);
             PhysicalMemory.Free(pt, 3);
             // Free any tracked PT/PD frames (unmap retains them).
